@@ -1,0 +1,5 @@
+# Firmware dumps are proprietary: keep them local.
+/firmware/*
+!/firmware/README.md
+/build/
+*.log
