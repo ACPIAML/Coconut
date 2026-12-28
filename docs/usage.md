@@ -119,6 +119,9 @@ in WSL. What was saved in WSL is copied at the first start without it.
 - **Read-only disks** in the options of an IHU: it can still write while it runs,
   but forgets that when it is switched off. It starts with the changes saved
   before.
+- **Full start** in the options: the IHU normally continues from a snapshot of
+  Windows that the maker put on the eMMC. With this, Windows starts from the
+  beginning. A dump with a changed system needs it.
 - **Discard what it saved…** in the menu goes back to the dumps, and deletes the
   snapshots.
 - With another dump for a disk, that disk starts without the changes. They come

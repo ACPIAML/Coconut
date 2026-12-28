@@ -525,6 +525,10 @@ class OptionsPage(Page):
         self.read_only = QCheckBox("On", checked=machine.read_only)
         self.row("Read-only disks", "Everything the IHU saves is lost when "
                                     "you switch it off.", self.read_only)
+        self.full_start = QCheckBox("On", checked=machine.full_start)
+        self.row("Full start", "Starts Windows without the IHU's own startup "
+                               "snapshot. Needed for a modified system.",
+                 self.full_start)
         self.group("Picture and sound")
         self.graphics = self.combo(machines.GRAPHICS, machine.graphics)
         self.row("Graphics", "Try software if the picture is wrong or black.",
@@ -625,6 +629,7 @@ class OptionsPage(Page):
         machine.sound = self.sound.isChecked()
         machine.agent = self.agent.isChecked()
         machine.read_only = self.read_only.isChecked()
+        machine.full_start = self.full_start.isChecked()
         machine.hardware_log = self.hardware_log.isChecked()
         machine.debug_port = self.port.value()
         machine.debug_wait = self.wait.isChecked()

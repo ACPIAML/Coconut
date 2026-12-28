@@ -139,6 +139,7 @@ class Machine:
     hardware_log: bool = True
     agent: bool = True
     read_only: bool = False     # forget what the IHU writes
+    full_start: bool = False    # do not use the IHU's startup snapshot
     arguments: str = ""
     note: str = ""
     colour: str = ""

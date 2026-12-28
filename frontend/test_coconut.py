@@ -643,6 +643,38 @@ class PanelTests(Folder):
         self.assertTrue(app)
 
 
+class FullStartTests(Folder):
+    def setUp(self):
+        super().setUp()
+        self.session = session.Session(machines.Library(), machines.Machine(
+            "x", "X", "volvo-spa-ihu", {}, full_start=True))
+        self.sent = []
+        self.session.send = lambda channel, data: self.sent.append(
+            (channel, data))
+
+    def test_asks_until_the_bootloader_answers(self):
+        self.session.connected({"running": True}, None)
+        self.assertTrue(self.session.full_start.isActive())
+        self.session.ask_full_start()
+        self.assertIn((bridge.SERIAL, session.FULL_START), self.sent)
+        self.session.append_log("t1: loading flag\n")
+        self.assertFalse(self.session.full_start.isActive())
+        self.session.receive_qmp({"event": "RESET"})
+        self.assertTrue(self.session.full_start.isActive())
+
+    def test_gives_up(self):
+        self.session.begin_full_start()
+        self.session.full_start_until = 0
+        self.session.ask_full_start()
+        self.assertFalse(self.session.full_start.isActive())
+        self.assertEqual(self.sent, [])
+
+    def test_only_if_wanted(self):
+        self.session.machine.full_start = False
+        self.session.connected({"running": True}, None)
+        self.assertFalse(self.session.full_start.isActive())
+
+
 class SnapshotSessionTests(Folder):
     """With a QEMU that is played by the test"""
 

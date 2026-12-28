@@ -21,6 +21,10 @@ OFF, STARTING, RUNNING, PAUSED, STOPPING, FAILED = range(6)
 SHUT_DOWN_SECONDS = 60      # it needs about 25
 STATE_NAMES = ["Off", "Starting", "Running", "Paused", "Stopping", "Failed"]
 LOG_LINES = 50000
+# The bootloader takes this on the debug serial port, and then says so
+FULL_START = b"FORCE\x02\x06\x77"
+FULL_START_MARK = "loading flag"
+FULL_START_SECONDS = 10
 # The bootloader and the crash debugger also end lines with \r alone
 LINE_END = re.compile(r"\r*\n\r*|\r+(?=[^\r\n])")
 
@@ -120,6 +124,9 @@ class Session(QObject):
         self.killer = QTimer(self, interval=4000, singleShot=True)
         self.killer.timeout.connect(self.kill)
         self.can_shut_down = self.shutting_down = False
+        self.full_start = QTimer(self, interval=200)
+        self.full_start.timeout.connect(self.ask_full_start)
+        self.full_start_until = 0
         self.debug_switches, self.debug_button = 0, False
         self.debug_found = False
 
@@ -223,6 +230,7 @@ class Session(QObject):
 
     def finish(self, error):
         self.awake.stop()
+        self.full_start.stop()
         self.killer.stop()
         if self.partial:
             self.append_log("\n")
@@ -331,6 +339,8 @@ class Session(QObject):
         self.log.extend(lines)
         for line in lines:
             self.agent.watch(line)
+            if FULL_START_MARK in line:
+                self.full_start.stop()
             if self.shut_down_mark and self.shut_down_mark in line:
                 self.can_shut_down = True
         if lines:
@@ -379,6 +389,7 @@ class Session(QObject):
         elif event == "RESET":
             self.agent.reset()
             self.started_at = time.monotonic()
+            self.begin_full_start()
             self.changed.emit()
         elif event == "DEVICE_DELETED":
             if self.usb.pop(message["data"].get("device"), None):
@@ -392,7 +403,24 @@ class Session(QObject):
         if self.snapshot and self.state != STOPPING:
             self.load_snapshot(self.snapshot)
         elif self.state != STOPPING:
+            self.begin_full_start()
             self.set_state(RUNNING if status and status["running"] else PAUSED)
+
+    def begin_full_start(self):
+        """Without it, the bootloader restores the memory of an earlier start,
+        with the drivers of that time"""
+        if self.machine.full_start:
+            self.full_start_until = time.monotonic() + FULL_START_SECONDS
+            self.full_start.start()
+
+    def ask_full_start(self):
+        # It only listens for a moment, so keep asking
+        if self.state == PAUSED:
+            self.full_start_until = time.monotonic() + FULL_START_SECONDS
+        elif time.monotonic() > self.full_start_until:
+            self.full_start.stop()
+        else:
+            self.send(bridge.SERIAL, FULL_START)
 
     def toggle_pause(self):
         if self.task:
