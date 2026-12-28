@@ -59,6 +59,12 @@ QPushButton#primary:hover { background: %(accent_hover)s; }
 QPushButton#primary:focus { border-color: %(text)s; }
 QPushButton#primary:disabled { background: %(line)s; color: %(soft)s;
     border-color: %(line)s; }
+QPushButton#gear { font-size: 11pt; font-weight: 600; padding: 6px 0; }
+QPushButton#gear:checked { background: %(accent)s; color: %(on_accent)s;
+    border-color: %(accent)s; }
+QPushButton#gear:checked:disabled { background: %(line)s; color: %(soft)s;
+    border-color: %(line)s; }
+QPushButton#gear:checked:focus { border-color: %(text)s; }
 QPushButton#flat { background: transparent; border-color: transparent;
     text-align: left; }
 QPushButton#flat:hover { background: %(hover)s; }

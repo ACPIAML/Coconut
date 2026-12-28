@@ -22,11 +22,13 @@ from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame,
 from . import INSTALLED, images, machines, style
 from .agent import AgentError, selection
 from .debug import DebugPage
+from .car import CarPage
 from .debugger import DebuggerPage
 from .editor import EmulatorSettings, safe_identify
 from .log import LogPage
 from .package import is_package
 from .panel import SidePanel
+from .patched import PatchedStart
 from .screen import ScreenView
 from .session import (FAILED, OFF, PAUSED, RUNNING, STARTING, STATE_NAMES,
                       STOPPING, Session, discard_changes)
@@ -326,7 +328,8 @@ class Window(QMainWindow):
         self.stack.addWidget(self.overview)
         self.split.addWidget(self.stack)
         # Further pages go here, see SidePanel for what they need
-        self.panel = SidePanel(LogPage(), DebuggerPage(), DebugPage())
+        self.panel = SidePanel(LogPage(), CarPage(), DebuggerPage(),
+                               DebugPage())
         self.panel.closed.connect(
             lambda: self.panel_button.setChecked(False))
         holder = QWidget()
@@ -352,6 +355,7 @@ class Window(QMainWindow):
                              ("Ctrl+S", self.screenshot),
                              ("Ctrl+R", self.run_again),
                              ("Ctrl+L", lambda: self.toggle_page("log")),
+                             ("Ctrl+K", lambda: self.toggle_page("car")),
                              ("Ctrl+M",
                               lambda: self.toggle_page("debugger")),
                              ("Ctrl+D", lambda: self.toggle_page("debug"))):
@@ -568,6 +572,13 @@ class Window(QMainWindow):
         elif s.agent.programs:
             names = dict.fromkeys(p.name for p in s.agent.programs.values())
             text += f", running {', '.join(names)}"
+        if s.patched:
+            text += ", patched"
+            files = sum(p["on"] for p in s.machine.patches)
+            if files:
+                text += f": {files} file{'s' if files > 1 else ''}"
+            if s.machine.kernel:
+                text += " and own NK" if files else ": own NK"
         if s.usb:
             text += f", USB: {', '.join(s.usb.values())}"
         self.state.setText(text)
@@ -605,6 +616,21 @@ class Window(QMainWindow):
     def start(self):
         if self.session and not self.session.active:
             self.session.start()
+
+    def start_patched(self):
+        s = self.session
+        if not s or s.active or not machines.can_patch(self.library,
+                                                       s.machine):
+            return
+        machine = deepcopy(s.machine)
+        wanted = PatchedStart(self.library, machine, self).exec()
+        if machine != s.machine:
+            if not self.attempt(self.library.save, machine):
+                return
+            s.machine = machine
+            self.fill_list(machine.id)
+        if wanted == QDialog.DialogCode.Accepted:
+            s.start(patched=True)
 
     def toggle_power(self):
         if self.session.active:
@@ -804,6 +830,10 @@ class Window(QMainWindow):
     def fill_menu(self, menu):
         s = self.session
         menu.clear()
+        menu.addAction("Start with patched files…", self.start_patched
+                       ).setEnabled(not s.active and machines.can_patch(
+                           self.library, s.machine))
+        menu.addSeparator()
         menu.addAction("Change setup…", self.edit).setEnabled(not s.active)
         menu.addAction("Rename\tF2", self.rename)
         menu.addAction("Duplicate", self.duplicate)

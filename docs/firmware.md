@@ -35,6 +35,25 @@ slots, each an independent block with a 12-byte header:
 Unpack with `tools/nk_unpack.py`. All 17 blocks of SPAPlus12.02.00.01 pass both
 the size and checksum checks. Result: 0x932AE24 bytes, 407 modules, 150 files.
 
+### Files and modules
+
+The header (`ROMHDR`) lists modules, which are programs and libraries split into
+sections, and plain files. Each module has a fixed address, and its room ends
+where the next one begins. Sections and files may be compressed in pages: the
+unpacked size as u24, the end of each page as u24, then LZX with a 64 KB window.
+`frontend/coconut/nk.py` reads and replaces them, `lzx.py` unpacks them.
+
+### Startup snapshot
+
+The main image starts at sector 10,944,512 of the eMMC, and a snapshot of the
+started Windows is at sectors 11,206,656 to 11,218,944. The snapshot stores the
+checksum of the image it was made from, and the bootloader rejects it with any
+other image.
+
+For a full start, Coconut sends `46 4F 52 43 45 02 06 77` ("FORCE", 0x0206,
+checksum) to the debug serial port. The bootloader reads it once, about half a
+second after it has set up the port, and then ignores the snapshot.
+
 ## Memory map (from the OEM address tables)
 
 | Virtual | Physical | Size | Used by |
@@ -72,6 +91,8 @@ Seen so far: 0xB7B00000 is physical 0x18000000 (FPGA), 0xB7C00000 is physical
 - SCIFA1 (E6C50000): control link of the LVDS display.
 - HSCIF0 (E62C0000): sub-CPU.
 - HSCIF1 (E62C8000): Bluetooth controller (CSR8311).
+- FPGA offset 0x400: a 16550, with a register every 2 bytes. `com16550.dll` uses
+  it on a full start. Nothing is connected to it in the emulator.
 
 ## Debug board
 
@@ -100,6 +121,35 @@ A development board on the external bus at 0x04000000. The bootloader,
 The boot address goes in E6160010 (address >> 8, bit 4 enables it). Cores are
 powered up through E6154010 and released from reset through E6160040. The
 bootloader needs core 1, and the kernel contains the same wake-up code.
+
+## Signals of the car
+
+The sub-CPU is on the car's buses, and passes signals on in its own messages. A
+message has a command, a subcommand and data. Bit 7 of the subcommand is set in
+answers and in what the sub-CPU sends by itself. The programs in the image expect
+these. Numbers have their high byte first.
+
+| Message | Data |
+|---|---|
+| `85 85`, or `85 84` as the answer to `85 04` | On, ignition, backlight, infotainment, usage mode, car mode, energy level, power level |
+| `96 8f`, the answer to `96 0f` | The same, and two bytes that are not known |
+| `53 83`, also the answer to `53 03` | Gear: 0 P, 1 D, 2 R, 3 N |
+| `a9 85` | Speed in steps of 0.00391 m/s, 2 bytes |
+| `ad 8f`; `53 8a` for the parking camera | Motion: 1 to 3 standing, 4 and 5 forward, 6 and 7 backward |
+| `ad 93` | Locks: state, and what has locked them |
+| `ad 96` | 1 at night |
+| `ae 99`, `ae 9a` | 1 if there is little fuel left, and for the warning |
+| `af 80`, `af 81` | Fuel used, raw and filtered: a counter of 8 bits. The unit is not known |
+| `af 84` | Distance: a counter of 8 bits, probably in m |
+| `53 86`, the answer to `53 06` | Doors: front, rear and tail. The bits are not known, and it is not sent yet |
+
+The usage mode goes from 0 to 4. The climate controls turn on with 4. Volvo's
+names for them seem to be abandoned, inactive, convenience, active and driving.
+A signal does not need to be repeated: the sub-CPU reports with messages of its
+own when one is missing.
+
+To try other messages, set the property `message` of `/machine/car` in QEMU to
+the bytes in hexadecimal, for example `a9850de0`.
 
 ## Tap sounds
 
@@ -160,3 +210,6 @@ VCM always answers 0. The recordings in
   OpenGL ES libraries are hooked in RAM, and the PC's OpenGL ES does the work.
 - **Sub-CPU, FPGA, sound processor, Bluetooth**: only their answers are
   imitated, partly by guesswork.
+- **AppLoader.exe**: on a full start it signals an event for NEventWatcher.exe
+  and closes it a second later. Programs load slower here, so that could be too
+  early, and the screen stayed black. It waits ten seconds, changed in RAM only.

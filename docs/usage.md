@@ -90,6 +90,7 @@ everything at the end.
 | Ctrl+S | Save a screenshot |
 | Ctrl+R | Repeat the last program, see [programs.md](programs.md) |
 | Ctrl+L | Show or hide the boot log, a tab of the side panel |
+| Ctrl+K | Show or hide the car, another tab |
 | Ctrl+M | Show or hide the debugger, another tab |
 | Ctrl+D | Show or hide the debug board, another tab |
 
@@ -127,6 +128,29 @@ in WSL. What was saved in WSL is copied at the first start without it.
 - With another dump for a disk, that disk starts without the changes. They come
   back with the old dump. A duplicated IHU starts from the dumps, too.
 
+## Start with patched files
+
+**⋯ > Start with patched files…**, while the IHU is off, tries out changes to the
+Windows CE image without touching the dumps.
+
+- **Add…** or drag files into the list. Each replaces the file of the same name
+  in the image, or one that you choose. The box in front of a file leaves it out
+  for one start.
+- **Save original…** gets a file out of the image, for example to edit it.
+- **Choose an NK file…** starts another image instead of the one on the eMMC. It
+  can be compressed as on the eMMC, unpacked, or a `B000FF` file. Files can be
+  replaced in it, too.
+- **Do not save to the disks during this run** keeps what a patch does away from
+  your saved changes.
+
+The header and the start of the boot log say what is patched. The next normal
+start uses the original image again. The list is remembered, and the files are
+read again at each patched start.
+
+This is always a full start, so it takes longer. `nk.exe`, `kernel.dll` and
+`kitl.dll` cannot be replaced one by one, only with another NK file. New files
+cannot be added to the image.
+
 ## USB stick
 
 **USB > Plug in a disk image…** plugs a stick into the only USB port. The image
@@ -137,6 +161,25 @@ is a FAT32 disk in raw or qcow2 format.
 - **Read-only** in the same menu protects it, like the switch on some sticks. It
   can only be changed while nothing is plugged in.
 - Dumps of an IHU are always read-only.
+
+## Car
+
+The **Car** tab drives the car that the IHU believes to be in. Changes apply at
+once while the IHU runs. It hears them until you change them again, also after
+a restart. They are forgotten when Coconut closes, and are not part of a
+snapshot.
+
+- **Speed**: drag the needle, or use the mouse wheel or the arrow keys. In park,
+  the car shifts to drive first.
+- **Gear**: P, R, N or D. Shifting to park stops the car.
+- **Night**, **Locked** and **Low fuel**: click the headlights, the lock or the
+  fuel cap in the picture, or use the boxes.
+- **Ignition**: the climate controls turn on with **Driving**. The names of the
+  five steps are guesses.
+
+The programs in the IHU receive these signals, but few of them show something on
+the screen. A car only tells the IHU whether there is little fuel left, not how
+much. The average consumption does not change yet, and there are no doors yet.
 
 ## Debugger
 
@@ -158,6 +201,12 @@ for a moment.
 
 While the IHU runs, the registers are a rough picture: they were not all read at
 exactly the same moment. Pause it for exact ones.
+
+To set breakpoints or step, use GDB, Ghidra or IDA on the same PC: turn on **GDB
+server** in the options of the IHU, start it, and connect the debugger to
+`localhost`, port 1234. The IHU stands still while the debugger has stopped it.
+**Wait at power-on** keeps it at the first instruction until the debugger lets it
+go on.
 
 ## Debug board
 

@@ -14,14 +14,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPointF, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
-from coconut import (agent, bridge, debug, debugger, engine, images, log,
-                     machines, memory, package, panel, session, window,
+from coconut import (agent, bridge, car, debug, debugger, engine, images, log,
+                     lzx, machines, memory, nk, package, panel, patched,
+                     session, window,
                      wizard)
 from coconut.rfb import Rfb
 from coconut.screen import ScreenView
@@ -151,6 +152,47 @@ class MachineTests(Folder):
         machine.debug_port = 1234
         self.assertEqual(machines.prepare(library, machine)["args"],
                          ["-gdb", "tcp:127.0.0.1:1234", "-S"])
+
+    def test_gdb_in_the_setup(self):
+        app = QApplication.instance() or QApplication([])
+        machine = machines.Machine("a", "Car", "volvo-spa-ihu")
+        dialog = wizard.IhuWizard(machines.Library(), machine)
+        self.addCleanup(dialog.deleteLater)
+        page = next(p for p in dialog.pages
+                    if isinstance(p, wizard.OptionsPage))
+        page.store(machine)
+        self.assertEqual(machine.debug_port, 0)
+        self.assertFalse(page.port.isEnabled() or page.wait.isEnabled())
+        page.gdb.click()
+        page.store(machine)
+        self.assertEqual(machine.debug_port, 1234)
+        page.port.selectAll()
+        QTest.keyClicks(page.port, "2345")
+        page.wait.click()
+        page.store(machine)
+        self.assertEqual((machine.debug_port, machine.debug_wait),
+                         (2345, True))
+        self.assertTrue(app)
+
+    def test_texts_in_the_setup_are_whole(self):
+        """Some of these lengths need a new line in any font"""
+        app = QApplication.instance() or QApplication([])
+        page = wizard.Page(None, "Page", "Page")
+        self.addCleanup(page.deleteLater)
+        card = wizard.Card()
+        labels = [wizard.words("word " * n) for n in range(5, 60)]
+        for label in labels:
+            card.column.addWidget(label)
+        page.column.addWidget(card)
+        page.finish()
+        page.show()
+        for width in (560, 730, 1000):
+            page.resize(width, 600)
+            app.processEvents()
+            for label in labels:
+                self.assertGreaterEqual(
+                    label.height(), label.heightForWidth(label.width()),
+                    (width, len(label.text())))
 
     def test_disk_folders(self):
         for name in ("HDD10", "hdd3", "HDD1", "Other"):
@@ -867,6 +909,83 @@ class DebugBoardTests(Folder):
         self.assertFalse(self.page.command.isEnabled())
 
 
+class CarTests(Folder):
+    def setUp(self):
+        super().setUp()
+        self.app = QApplication.instance() or QApplication([])
+        self.session = session.Session(machines.Library(), machines.Machine(
+            "x", "X", "volvo-spa-ihu", {}))
+        self.sent, self.error = [], None
+        self.session.execute = self.execute
+        self.page = car.CarPage()
+        self.addCleanup(self.page.deleteLater)
+        self.page.resize(360, 760)
+        self.page.show()
+        self.page.show_session(self.session)
+
+    def execute(self, command, reply=None, **arguments):
+        if command == "qom-set":
+            self.assertEqual(arguments["path"], "/machine/car")
+            self.sent.append((arguments["property"], arguments["value"]))
+            reply({}, self.error)
+
+    def run_it(self):
+        self.session.set_state(session.STARTING)
+        self.session.connected({"running": True}, None)
+
+    def test_speed(self):
+        self.run_it()
+        meter = self.page.meter
+        middle, radius = meter.place()
+        QTest.mouseClick(meter, Qt.MouseButton.LeftButton,
+                         pos=(middle - QPointF(0, radius / 2)).toPoint())
+        self.assertEqual(self.sent, [("gear", car.DRIVE), ("speed", 125)])
+        QTest.keyClick(meter, Qt.Key.Key_Up)
+        self.assertEqual(self.sent[2:], [("speed", 126)])
+        self.assertTrue(self.page.view.timer.isActive())
+        self.page.gears.button(car.PARK).click()
+        self.assertEqual(self.sent[3:], [("speed", 0), ("gear", car.PARK)])
+        self.assertEqual(meter.speed, 0)
+        self.assertFalse(self.page.view.timer.isActive())
+
+    def test_ends_of_the_scale(self):
+        meter = self.page.meter
+        middle, _ = meter.place()
+        for x, speed in ((-5, 0), (5, car.TOP_SPEED)):
+            self.assertEqual(meter.speed_at(middle + QPointF(x, 50)), speed)
+
+    def test_parts_of_the_picture(self):
+        self.run_it()
+        view = self.page.view
+        for name, area, _ in view.PARTS:
+            at = area.center()
+            place = QPointF((at.x() - 60) * view.scale() + view.width() / 2,
+                            at.y() * view.scale()).toPoint()
+            QTest.mouseClick(view, Qt.MouseButton.LeftButton, pos=place)
+            self.assertEqual(self.sent.pop(), (name, True))
+            self.assertFalse(view.grab().isNull())  # It raises errors
+            self.assertTrue(self.page.switches[name].isChecked())
+            self.page.switches[name].click()
+            self.assertEqual(self.sent.pop(), (name, False))
+
+    def test_is_told_to_a_new_qemu(self):
+        self.page.set("night", True)
+        self.page.set("usage-mode", 4)
+        self.assertEqual(self.sent, [])         # It is off
+        self.run_it()
+        self.assertEqual(self.sent, [("usage-mode", 4), ("night", True)])
+
+    def test_qemu_or_model_without_it(self):
+        self.error = "not found"
+        self.run_it()
+        self.page.drive(50)
+        self.assertEqual(len(self.sent), 1)     # and no more after that
+        self.assertFalse(self.page.controls.isEnabled())
+        del self.session.board["car"]
+        self.page.refresh()
+        self.assertEqual(self.page.stack.currentIndex(), 0)
+
+
 class DebuggerTests(Folder):
     def setUp(self):
         super().setUp()
@@ -1013,6 +1132,291 @@ class DebuggerTests(Folder):
         self.assertEqual(view.cursor, 0xFFFFFFFF)
         self.page.space.setCurrentIndex(1)
         self.assertEqual(view.limit, 1 << 40)
+
+
+
+def program(base=0x10000000, machine=0x1c2, value=0x1010, flags=0x2102):
+    """A DLL with a section for code, one for data and one for relocation. The
+    word at 0x1008 is the address of value, in the DLL"""
+    data = bytearray(0x800)
+    data[:2] = b"MZ"
+    struct.pack_into("<I", data, 0x3c, 0x80)
+    struct.pack_into("<4sHHIIIHH", data, 0x80, b"PE\0\0", machine, 3, 1, 0,
+                     0, 224, flags)
+    o = 0x98
+    struct.pack_into("<H", data, o, 0x10b)
+    struct.pack_into("<I", data, o + 16, 0x1000)
+    struct.pack_into("<3I", data, o + 28, base, 0x1000, 0x200)
+    struct.pack_into("<2I", data, o + 56, 0x4000, 0x200)
+    struct.pack_into("<I", data, o + 92, 16)
+    struct.pack_into("<2I", data, o + 96 + 40, 0x3000, 12)
+    for i, (size, look) in enumerate(((0x1c, 0x60000020), (8, 0xc0000040),
+                                      (12, 0x42000040))):
+        struct.pack_into("<8s6I2HI", data, o + 224 + 40 * i, b"s%d" % i, size,
+                         0x1000 * (i + 1), 0x200, 0x200 * (i + 1), 0, 0, 0, 0,
+                         look)
+    struct.pack_into("<I", data, 0x208, base + value)
+    data[0x20c:0x214] = b"codecode"
+    data[0x400:0x408] = b"variable"
+    struct.pack_into("<2I2H", data, 0x600, 0x1000, 12, 0x3008, 0)
+    return bytes(data)
+
+
+def ce_image():
+    """The module a.dll at 0x40010000 and the file b.txt"""
+    data = bytearray(0x3000)
+    a = nk.BASE
+
+    def put(offset, form, *values):
+        struct.pack_into(form, data, offset, *values)
+
+    toc = 0x2000
+    data[0x40:0x44] = b"ECEC"
+    put(0x44, "<2I", a + toc, toc)
+    put(toc + 8, "<4I", a, a + 0x2f00, 1, a + 0x100000)
+    put(toc + 0x30, "<I", 1)
+    put(toc + 0x54, "<8I", 0x807, 0, 0, 99, a + 0x100, a + 0x200, a + 0x300,
+        a)
+    put(toc + 0x74, "<7I", 0x807, 0, 0, 5, 5, a + 0x110, a + 0x120)
+    data[0x100:0x106], data[0x110:0x116] = b"a.dll\0", b"b.txt\0"
+    data[0x120:0x125] = b"hello"
+    put(0x200, "<HHIIHHIIIII", 1, 0x2102, 0x1000, 0x40010000, 7, 0, 0, 0x2000,
+        0, 0, 1)
+    put(0x26c, "<H", 9)
+    put(0x300, "<6I", 8, 0x1000, 0x1000, a + 0x1000, 0x40011000, 0x60000020)
+    data[0x1000:0x1008] = b"old code"
+    return bytes(data)
+
+
+def slots(data, size=0x1800):
+    return b"".join(nk.make_slot(data[i:i + size])
+                    for i in range(0, len(data), size))
+
+
+class KernelTests(Folder):
+    def built(self, kernel, replacements):
+        extents, size = nk.build(kernel, nk.patch(kernel, replacements),
+                                 self.folder / "new")
+        self.addCleanup(kernel.__exit__)
+        self.assertTrue(all(e.offset % 512 == e.bytes % 512 == 0
+                            for e in extents))
+        result = nk.Nk(images.Image(extents))
+        self.addCleanup(result.__exit__)
+        # What the bootloader adds up ends with the last block
+        with images.Image(extents) as image:
+            image.seek(image.size - nk.SLOT + 8)
+            stored, = struct.unpack("<I", image.read(4))
+            self.assertEqual(size, image.size - nk.SLOT + (stored + 3 & ~3))
+        return result, extents
+
+    def test_formats(self):
+        raw = ce_image()
+        records = b"B000FF\n" + struct.pack("<2I", nk.BASE, len(raw))
+        for start in (0, 0x1800):
+            piece = raw[start:start + 0x1800]
+            records += struct.pack("<3I", nk.BASE + start, len(piece),
+                                   sum(piece)) + piece
+        records += struct.pack("<3I", 0, nk.BASE + 0x1000, 0)
+        # Other data can follow, and a file can end within the last slot
+        for data in (raw, records, slots(raw) + b"x" * nk.SLOT,
+                     slots(raw)[:nk.SLOT + 0x1900]):
+            with nk.Nk.open(self.write("nk.bin", data)) as kernel:
+                self.assertEqual([(e.name, e.module) for e in kernel.entries],
+                                 [("a.dll", True), ("b.txt", False)])
+                self.assertEqual(kernel.extract(kernel.find("B.TXT")),
+                                 b"hello")
+                result, _ = self.built(kernel, [])
+                self.assertEqual(result.read(nk.BASE, 0x2f00), raw[:0x2f00])
+
+    def test_not_an_image(self):
+        raw = ce_image()
+        for data in (b"", bytes(5000), slots(raw)[:nk.SLOT], raw[:0x2100],
+                     b"B000FF\n" + bytes(80)):
+            with self.assertRaises(nk.NkError):
+                nk.Nk.open(self.write("nk.bin", data))
+
+    def test_replacing(self):
+        path = self.write("nk.bin", slots(ce_image()))
+        with nk.Nk.open(path) as kernel:
+            text = os.urandom(5_000_00)
+            result, extents = self.built(kernel, [
+                (kernel.find("b.txt"), text),
+                (kernel.find("a.dll"), program())])
+        # The first slot is still that of the dump
+        self.assertEqual((extents[0].path, extents[0].offset), (path, 0))
+        self.assertEqual(result.extract(result.find("b.txt")), text)
+        entry = result.find("a.dll")
+        code, data = result.section_list(entry)
+        self.assertEqual((code.address, code.stored, code.data % 0x1000),
+                         (0x40011000, 0x1000, 0))
+        self.assertEqual(result.read(code.data + 8, 12),
+                         struct.pack("<I", 0x40011010) + b"codecode")
+        self.assertEqual(result.read(data.data, 8), b"variable")
+        # One that comes from the image can go back into it
+        again = nk.check(result, entry, result.extract(entry))
+        self.assertEqual([s.rva for s, _ in again.sections], [0x1000, 0x2000])
+
+    def test_unsuitable_programs(self):
+        with nk.Nk.open(self.write("nk.bin", ce_image())) as kernel:
+            entry = kernel.find("a.dll")
+            fixed = bytearray(program())
+            struct.pack_into("<2I", fixed, 0x98 + 96 + 40, 0, 0)
+            for data, reason in ((b"text", "Not a program"),
+                                 (program(machine=0x14c), "Not for ARM"),
+                                 (program(flags=0x102), "cannot replace"),
+                                 (bytes(fixed), "/FIXED"),
+                                 (program()[:0x500], "incomplete"),
+                                 (program()[:0x90], "incomplete")):
+                with self.assertRaisesRegex(nk.NkError, reason):
+                    nk.check(kernel, entry, data)
+            with self.assertRaisesRegex(nk.NkError, "too big"):
+                nk.patch(kernel, [(kernel.find("b.txt"), bytes(0x100000))])
+
+    def test_addresses_in_instructions(self):
+        # movw r0, #0x1234; movt r0, #0x1000, for ARM and Thumb
+        arm = bytearray(struct.pack("<2I", 0xe3010234, 0xe3410000))
+        nk.move_wide_arm(arm, 0, 0x3000f000)
+        self.assertEqual(arm, struct.pack("<2I", 0xe3000234, 0xe3440001))
+        thumb = bytearray(struct.pack("<4H", 0xf241, 0x2034, 0xf2c1, 0x0000))
+        nk.move_wide_thumb(thumb, 0, 0x3000f800)
+        self.assertEqual(thumb, struct.pack("<4H", 0xf640, 0x2034, 0xf2c4,
+                                            0x0001))
+
+    def test_compressed_pages(self):
+        # A block of LZX that is not compressed, a page that is not, zeros
+        bits = 3 << 28 | 8 << 4         # no translation, type 3, 8 bytes
+        block = struct.pack("<2H3I", bits >> 16, bits & 0xffff, 1, 1, 1)
+        self.assertEqual(lzx.unpack(block + b"12345678", 8), b"12345678")
+        page = os.urandom(0x1000)
+        size, ends = 0x2005, (0x100c, 0x100c, 0x1011)
+        data = b"".join(n.to_bytes(3, "little") for n in (size, *ends))
+        self.assertEqual(nk.unpack_pages(data + page + b"12345"),
+                         page + bytes(0x1000) + b"12345")
+        with self.assertRaises(nk.NkError):
+            nk.unpack_pages(data + page)
+
+
+class PatchedStartTests(Folder):
+    def setUp(self):
+        super().setUp()
+        start = 100
+        flash = bytearray(os.urandom(images.QSPI_SIZE))
+        emmc = bytearray(start * 512) + slots(ce_image()) + bytes(8 * nk.SLOT)
+        emmc[446:512] = bytes(64) + b"\x55\xaa"
+        for offset in machines.match_qspi.RECORDS:
+            record = bytearray(0xf4)
+            size = nk.SLOT + 0x1815 if offset == 0xf0000 else 64
+            struct.pack_into("<5I", record, 0, 0x1000, size, 0, 0, start)
+            struct.pack_into("<I", record, 0xf0,
+                             machines.match_qspi.record_sum(record))
+            flash[offset:offset + 0xf4] = machines.match_qspi.swap(record)
+        self.library = machines.Library()
+        self.machine = machines.Machine("x", "X", "volvo-spa-ihu", {
+            "qspi": {"path": self.write("qspi", flash)},
+            "emmc": {"path": self.write("emmc", emmc)}})
+        self.new = self.write("b.txt", b"new text")
+        self.machine.patches = [{"name": "b.txt", "module": False,
+                                 "path": self.new, "on": True}]
+        kinds = {"qspi": "qspi", "emmc": "emmc"}
+        patch = mock.patch.object(images, "identify", lambda path: images.Info(
+            kinds.get(Path(path).name, ""), 0))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_request(self):
+        stock = machines.prepare(self.library, self.machine)
+        request = machines.prepare(self.library, self.machine, True)
+        self.assertEqual((stock["read_only"], request["read_only"]),
+                         (False, True))
+        self.assertEqual(request["patched"], [f"b.txt: {self.new}"])
+        for old, new in zip(stock["drives"], request["drives"]):
+            # What was saved belongs to the disks without the patches
+            self.assertEqual(new["original"], {k: v for k, v in old.items()
+                                               if k in new["original"]})
+        extents = [images.Extent(**e) for e in request["drives"][1]["extents"]]
+        with images.Image(extents) as emmc, \
+                open(request["drives"][0]["path"], "rb") as flash:
+            self.assertEqual(emmc.size, os.path.getsize(
+                self.machine.file("emmc")))
+            with nk.Nk(emmc, 100 * 512) as kernel:
+                self.assertEqual(kernel.extract(kernel.find("b.txt")),
+                                 b"new text")
+            flash.seek(0xf0000)
+            record = machines.match_qspi.swap(flash.read(20))
+            _, size, total = struct.unpack_from("<3I", record)
+            emmc.seek(100 * 512)
+            self.assertEqual(total, machines.match_qspi.checksum(
+                emmc.read(size)))
+
+    def test_missing_file(self):
+        os.remove(self.new)
+        with self.assertRaisesRegex(machines.SetupError, "b.txt"):
+            machines.prepare(self.library, self.machine, True)
+
+    def test_only_one_start(self):
+        s = session.Session(self.library, self.machine)
+        with mock.patch.object(session.threading, "Thread"):
+            s.start(patched=True)
+            self.assertTrue(s.read_only)
+            s.begin_full_start()
+            self.assertTrue(s.full_start.isActive())
+            s.finish("")
+            self.assertFalse(s.with_patches or s.read_only)
+            s.start()
+            s.begin_full_start()
+            self.assertFalse(s.full_start.isActive())
+            s.finish("")
+
+    def wait(self, dialog):
+        for _ in range(500):
+            QApplication.processEvents()
+            if not dialog.task:
+                return
+            QTest.qWait(10)
+        self.fail("The image was not read")
+
+    def test_dialog(self):
+        dialog = patched.PatchedStart(self.library, self.machine, None)
+        self.assertFalse(dialog.start_button.isEnabled())
+        self.wait(dialog)
+        self.assertTrue(dialog.start_button.isEnabled())
+        dialog.add([self.write("a.dll", b"nonsense")])
+        self.assertEqual(dialog.states, ["Ready", "Not a program file"])
+        self.assertFalse(dialog.start_button.isEnabled())
+        # The same name replaces the choice, and one that is off does not count
+        dialog.add([self.write("other/A.DLL", program())])
+        self.assertEqual(dialog.states, ["Ready", "Ready"])
+        dialog.table.item(0, patched.NAME).setCheckState(
+            Qt.CheckState.Unchecked)
+        dialog.table.selectRow(1)
+        saved = str(self.folder / "saved.dll")
+        with mock.patch.object(patched.QFileDialog, "getSaveFileName",
+                               return_value=(saved, "")):
+            dialog.save_original()
+        self.assertEqual(Path(saved).read_bytes()[:2], b"MZ")
+        dialog.forget.setChecked(False)
+        dialog.accept()
+        self.assertEqual([(p["name"], p["on"]) for p in self.machine.patches],
+                         [("b.txt", False), ("a.dll", True)])
+        self.assertTrue(self.machine.keep_patched)
+
+    def test_dialog_with_an_own_image(self):
+        self.machine.patches = []
+        dialog = patched.PatchedStart(self.library, self.machine, None)
+        self.wait(dialog)
+        self.assertFalse(dialog.start_button.isEnabled())
+        own = self.write("own.bin", ce_image())
+        self.assertTrue(patched.is_kernel(own))
+        dialog.kernel = own
+        dialog.load()
+        self.wait(dialog)
+        self.assertTrue(dialog.start_button.isEnabled())
+        dialog.kernel = self.new
+        dialog.load()
+        self.wait(dialog)
+        self.assertIn("not a Windows CE image", dialog.state.text())
+        dialog.reject()
+        self.assertEqual(self.machine.kernel, self.new)
 
 
 if __name__ == "__main__":

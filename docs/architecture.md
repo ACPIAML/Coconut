@@ -55,6 +55,7 @@ real ones do. Their files are in `qemu/hw/arm/`.
 |---|---|
 | PowerVR GPU | `volvo_ihu_gl.c`, see below |
 | Sub-CPU | `volvo_ihu_devs.c` answers its messages, and says how the car is equipped. Partly guesses |
+| The car | `volvo_ihu_car.c` makes up speed, gear and other signals, and sends them as the sub-CPU |
 | FPGA | `volvo_ihu_devs.c` |
 | Debug board | `volvo_ihu_debug.c`, only answers while it is connected. Its USB controller has registers but does nothing |
 | Display and touch panel | `volvo_ihu_display.c` turns the mouse into touches, and the Home key into the home button |

@@ -18,6 +18,8 @@ from .engine import build_folder
 sys.path.append(str(ROOT / "tools"))
 import match_qspi  # noqa: E402  (found through the line above)
 
+from . import nk  # noqa: E402
+
 GRAPHICS = [("auto", "Automatic"), ("host", "Graphics card"),
             ("software", "Software, slower")]
 
@@ -147,6 +149,11 @@ class Machine:
     debug_wait: bool = False
     debug_board: bool = False   # connected
     watches: list = field(default_factory=list)     # see debugger.py
+    # For a start with patched files only, see patched.py
+    # {"name": in the image, "module": bool, "path": file, "on": bool}
+    patches: list = field(default_factory=list)
+    kernel: str = ""            # an image instead of the one on the eMMC
+    keep_patched: bool = False  # what the IHU writes then
 
     def file(self, slot):
         return self.storage.get(slot, {}).get("path", "")
@@ -200,11 +207,12 @@ class Library:
 
     def remove(self, machine):
         self.path(machine.id).unlink(missing_ok=True)
-        self.cache(machine).unlink(missing_ok=True)
+        for name in ("qspi", "qspi-patched", "nk"):
+            self.cache(machine, name).unlink(missing_ok=True)
         self.machines.remove(machine)
 
-    def cache(self, machine):
-        return self.folder / "cache" / f"{machine.id}-qspi.bin"
+    def cache(self, machine, name="qspi"):
+        return self.folder / "cache" / f"{machine.id}-{name}.bin"
 
     def changes(self, machine):
         """The name for what this machine has written, see bridge.py. Another
@@ -246,16 +254,17 @@ def open_slot(machine, slot):
     return image
 
 
-def pair_qspi(machine, qspi, emmc, output):
+def pair_qspi(qspi, emmc, output, size_of_os=None):
     """Return a QSPI file whose records match the eMMC
 
     The bootloader refuses an eMMC from another software version than that of
     the flash. The dumps stay as they are: the changes go to a copy.
     """
     with qspi, emmc:
+        qspi.seek(0)
         original = qspi.read(qspi.size)
         paired = bytearray(original)
-        match_qspi.match(paired, emmc, log=lambda _: None)
+        match_qspi.match(paired, emmc, lambda _: None, size_of_os)
     if paired == original:
         return None
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -263,10 +272,79 @@ def pair_qspi(machine, qspi, emmc, output):
     return str(output)
 
 
-def prepare(library, machine):
+def kernel_slots(board):
+    """The entries for the QSPI flash and eMMC, which has the CE image"""
+    for slot in board["storage"]:
+        for other in board["storage"]:
+            if slot.get("pair_with") == other["id"]:
+                return slot, other
+    return None, None
+
+
+def can_patch(library, machine):
+    board = library.boards.get(machine.board, {"storage": []})
+    return all(
+        slot and machine.file(slot["id"]) for slot in kernel_slots(board))
+
+
+def open_kernel(library, machine, kernel=""):
+    """The CE image of a file, or that on the eMMC. Takes some seconds"""
+    if kernel:
+        return nk.Nk.open(kernel)
+    slots = kernel_slots(library.boards[machine.board])
+    with open_slot(machine, slots[0]) as qspi:
+        sector = match_qspi.os_sector(qspi.read(qspi.size))
+    emmc = open_slot(machine, slots[1])
+    try:
+        return nk.Nk(emmc, sector * images.SECTOR)
+    except BaseException:
+        emmc.__exit__()
+        raise
+
+
+def patch_kernel(library, machine, qspi, emmc):
+    """Return an eMMC with the changes to its CE image, the size of the CE
+    image, and descriptions of the changes"""
+    with qspi:
+        qspi.seek(0)
+        start = match_qspi.os_sector(qspi.read(qspi.size)) * images.SECTOR
+    replacements, names = [], []
+    with open_kernel(library, machine, machine.kernel) as kernel:
+        if machine.kernel:
+            names.append(f"Windows CE image: {machine.kernel}")
+        for wanted in machine.patches:
+            if not wanted["on"]:
+                continue
+            name, path = wanted["name"], wanted["path"]
+            entry = kernel.find(name, wanted["module"])
+            if not entry:
+                raise SetupError(f"{name} is not in the image")
+            try:
+                data = Path(path).read_bytes()
+                nk.check(kernel, entry, data)
+            except (OSError, nk.NkError) as error:
+                raise SetupError(f"{name}: {error}\n{path}") from error
+            replacements.append((entry, data))
+            names.append(f"{name}: {path}")
+        output = library.cache(machine, "nk")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        extents, size = nk.build(kernel, nk.patch(kernel, replacements),
+                                 output)
+    end = start + sum(e.bytes for e in extents)
+    table = images.partition_table(emmc.read(images.SECTOR)
+                                   if not emmc.seek(0) else b"")
+    if end > emmc.size or any(p.offset < end and p.offset + p.bytes > start
+                              for p in table):
+        raise SetupError("The image does not fit on the eMMC")
+    return images.Image(emmc.part(0, start) + extents +
+                        emmc.part(end, emmc.size - end)), size, names
+
+
+def prepare(library, machine, patched=False):
     """Check a machine and return the start request for the bridge.
 
-    Takes a second or so, as checksums of the eMMC are calculated.
+    Takes a second or so, as checksums of the eMMC are calculated. patched uses
+    the files that replace some in the CE image for this start.
     """
     board = library.boards.get(machine.board)
     if not board:
@@ -296,7 +374,7 @@ def prepare(library, machine):
         other = slot.get("pair_with")
         if slot["id"] in opened and other in opened:
             try:
-                paired = pair_qspi(machine, opened[slot["id"]], opened[other],
+                paired = pair_qspi(opened[slot["id"]], opened[other],
                                    library.cache(machine))
             except (ValueError, OSError, images.ImageError) as error:
                 raise SetupError(f"{slot['name']} does not belong to this "
@@ -305,6 +383,12 @@ def prepare(library, machine):
                 drive = next(d for d in drives if d["name"] == slot["id"])
                 drive.pop("extents", None)
                 drive.update(path=paired, format="raw")
+    names = []
+    if patched:
+        try:
+            names = use_patches(library, machine, board, drives, opened)
+        except (OSError, ValueError, nk.NkError, images.ImageError) as error:
+            raise SetupError(f"Windows CE image: {error}") from error
     arguments = []
     for option in board["options"]:
         value = machine.options.get(option["id"], option.get("default"))
@@ -318,7 +402,9 @@ def prepare(library, machine):
     return {
         "id": machine.id, "name": machine.name, "machine": board["machine"],
         "build": build_folder(library.settings),
-        "changes": library.changes(machine), "read_only": machine.read_only,
+        "changes": library.changes(machine), "read_only":
+            machine.read_only or patched and not machine.keep_patched,
+        "patched": names,
         "drives": drives, "screens": board["screens"],
         "graphics": machine.graphics, "sound": machine.sound,
         "hardware_log": machine.hardware_log,
@@ -326,6 +412,25 @@ def prepare(library, machine):
                  if machine.agent and board.get("agent") else "",
         "args": arguments + split_arguments(machine.arguments),
     }
+
+
+def use_patches(library, machine, board, drives, opened):
+    """The changed disks keep what the IHU has written to the original ones"""
+    slots = kernel_slots(board)
+    qspi, emmc = (opened[slot["id"]] for slot in slots)
+    with emmc:
+        changed, size, names = patch_kernel(library, machine, qspi, emmc)
+    paired = pair_qspi(qspi, changed, library.cache(machine, "qspi-patched"),
+                       size)
+    for slot, new in zip(slots, (
+            paired and {"path": paired, "format": "raw"},
+            {"extents": [asdict(e) for e in changed.extents]})):
+        drive = next(d for d in drives if d["name"] == slot["id"])
+        if new:
+            original = {k: drive.pop(k) for k in ("path", "format", "extents")
+                        if k in drive}
+            drive.update(new, original=original)
+    return names
 
 
 def split_arguments(text):

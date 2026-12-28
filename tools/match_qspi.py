@@ -98,8 +98,14 @@ def match_applications(qspi, emmc, log):
     qspi[AREA_SECTOR:AREA_SECTOR + AREA_SECTOR_SIZE] = swap(sector)
 
 
-def match(qspi, emmc, log=print):
-    """Change the bytearray qspi to match the open eMMC dump"""
+def os_sector(qspi):
+    """Where the OS image is on the eMMC"""
+    return struct.unpack_from("<I", swap(qspi[0xf0000:0xf0014]), 16)[0]
+
+
+def match(qspi, emmc, log=print, size_of_os=None):
+    """Change the bytearray qspi to match the open eMMC dump. The size of the OS
+    is only needed if it has another number of slots than before."""
     for offset, name in RECORDS.items():
         rec = bytearray(swap(qspi[offset:offset + RECORD_SUM + 4]))
         _, size, csum, _, sector = struct.unpack_from("<5I", rec)
@@ -110,7 +116,9 @@ def match(qspi, emmc, log=print):
             emmc.seek(sector * 512 + pos)
             return emmc.read(length)
 
-        new_size = os_size(read, size) if name == "OS" else size
+        new_size = size
+        if name == "OS":
+            new_size = size_of_os or os_size(read, size)
         new_csum = checksum(read(0, new_size))
         same = (size, csum) == (new_size, new_csum)
         log(f"{name:6} sector {sector:#x}: size {size:#x} -> "

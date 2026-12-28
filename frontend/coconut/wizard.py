@@ -17,11 +17,12 @@ from PySide6.QtWidgets import (QAbstractButton, QButtonGroup, QCheckBox,
 
 from . import FIRMWARE, ROOT, engine, images, machines, style
 from .editor import SlotEditor, safe_identify
-from .guide import GuideDialog, add_pictures, heading, words
+from .guide import GuideDialog, Picture, add_pictures, heading, words
 from .task import Task
 
 DUMP_GUIDE = ROOT / "docs" / "dump-spec.md"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+GDB_PORT = 1234
 OPEN, GOOD, WARN, SKIPPED = "open", "good", "warn", "skipped"
 
 
@@ -60,6 +61,14 @@ class Page(QScrollArea):
         if intro:
             self.column.addWidget(words(intro))
         self.setWidget(content)
+
+    def resizeEvent(self, event):
+        """Keeps the texts and cards at their greatest width with the margin.
+        Qt would find their height for the whole width and cut off lines"""
+        left, top, _, bottom = self.column.getContentsMargins()
+        space = self.viewport().width() - left - Picture.WIDEST
+        self.column.setContentsMargins(left, top, max(left, space), bottom)
+        super().resizeEvent(event)
 
     def status(self):
         return GOOD
@@ -555,15 +564,17 @@ class OptionsPage(Page):
         self.row("Hardware log", "Records access to hardware that is not "
                                  "emulated. The file can grow large.",
                  self.hardware_log)
-        self.port = QSpinBox(minimum=0, maximum=65535,
-                             value=machine.debug_port, specialValueText="Off")
-        self.row("Debugger port", "For GDB, Ghidra or IDA on localhost, for "
-                                  "example 1234.",
-                 self.port)
+        self.gdb = QCheckBox("On", checked=machine.debug_port > 0)
+        self.row("GDB server", "Lets GDB, Ghidra or IDA on this PC debug the "
+                               "IHU.", self.gdb)
+        self.port = QSpinBox(minimum=1024, maximum=65535,
+                             value=machine.debug_port or GDB_PORT)
+        self.row("GDB port", "Connect the debugger to this port of "
+                             "localhost.", self.port)
         self.wait = QCheckBox("On", checked=machine.debug_wait)
         self.row("Wait at power-on", "Lets you connect the debugger before "
                                      "the first instruction.", self.wait)
-        self.port.valueChanged.connect(self.check)
+        self.gdb.toggled.connect(self.check)
         self.arguments = QLineEdit(machine.arguments)
         self.arguments.setPlaceholderText("None")
         self.arguments.textChanged.connect(self.check)
@@ -577,22 +588,22 @@ class OptionsPage(Page):
     def group(self, name):
         self.column.addWidget(heading(name))
         card = Card()
-        self.grid = QGridLayout()
-        self.grid.setHorizontalSpacing(20)
-        self.grid.setVerticalSpacing(2)
-        self.grid.setColumnStretch(0, 1)
-        card.column.addLayout(self.grid)
+        card.column.setSpacing(14)
+        self.rows = card.column
         self.column.addWidget(card)
 
     def row(self, name, text, widget):
-        row = self.grid.rowCount()
-        if row > 1:
-            self.grid.setRowMinimumHeight(row, 12)
-            row += 1
-        self.grid.addWidget(words(name, "section"), row, 0)
-        self.grid.addWidget(words(text, "soft"), row + 1, 0)
-        widget.setMinimumWidth(190)
-        self.grid.addWidget(widget, row, 1, 2, 1, Qt.AlignmentFlag.AlignTop)
+        row = QHBoxLayout()
+        row.setSpacing(20)
+        texts = QVBoxLayout()
+        texts.setSpacing(2)
+        texts.addWidget(words(name, "section"))
+        if text:
+            texts.addWidget(words(text, "soft"))
+        row.addLayout(texts, 1)
+        widget.setFixedWidth(190)
+        row.addWidget(widget, 0, Qt.AlignmentFlag.AlignTop)
+        self.rows.addLayout(row)
         widget.setAccessibleName(name)
         widget.setAccessibleDescription(text)
 
@@ -605,14 +616,13 @@ class OptionsPage(Page):
         return box
 
     def check(self, *_):
-        self.wait.setEnabled(self.port.value() > 0)
+        self.port.setEnabled(self.gdb.isChecked())
+        self.wait.setEnabled(self.gdb.isChecked())
         problem = ""
         try:
             machines.split_arguments(self.arguments.text())
         except machines.SetupError as error:
             problem = str(error)
-        if 0 < self.port.value() < 1024:
-            problem = "Debugger port: choose 1024 or higher"
         self.problem.setText(problem)
         self.problem.setVisible(bool(problem))
         self.changed.emit()
@@ -631,7 +641,7 @@ class OptionsPage(Page):
         machine.read_only = self.read_only.isChecked()
         machine.full_start = self.full_start.isChecked()
         machine.hardware_log = self.hardware_log.isChecked()
-        machine.debug_port = self.port.value()
+        machine.debug_port = self.port.value() if self.gdb.isChecked() else 0
         machine.debug_wait = self.wait.isChecked()
         machine.arguments = self.arguments.text().strip()
 

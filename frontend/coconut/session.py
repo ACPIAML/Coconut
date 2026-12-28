@@ -23,6 +23,9 @@ STATE_NAMES = ["Off", "Starting", "Running", "Paused", "Stopping", "Failed"]
 LOG_LINES = 50000
 # The bootloader takes this on the debug serial port, and then says so
 FULL_START = b"FORCE\x02\x06\x77"
+# What the car tells the IHU, as QEMU has it at first
+CAR = {"usage-mode": 3, "gear": 0, "speed": 0, "locked": False,
+       "night": False, "low-fuel": False}
 FULL_START_MARK = "loading flag"
 FULL_START_SECONDS = 10
 # The bootloader and the crash debugger also end lines with \r alone
@@ -111,6 +114,8 @@ class Session(QObject):
         self.task = ""          # saving or loading a snapshot
         self.stop_after = False
         self.snapshot = None    # to start from
+        self.with_patches = False
+        self.patched = []       # descriptions of what is replaced in CE
         self.lock = threading.Lock()
         self.agent = Agent(lambda data: self.send(bridge.AGENT, data), self)
         self.agent.note.connect(self.note)
@@ -129,6 +134,8 @@ class Session(QObject):
         self.full_start_until = 0
         self.debug_switches, self.debug_button = 0, False
         self.debug_found = False
+        self.car = dict(CAR)
+        self.car_missing = False
 
     @property
     def board(self):
@@ -137,6 +144,12 @@ class Session(QObject):
     @property
     def changes(self):
         return self.library.changes(self.machine)
+
+    @property
+    def read_only(self):
+        """Whether what the IHU writes is forgotten"""
+        return self.machine.read_only or \
+            self.with_patches and not self.machine.keep_patched
 
     @property
     def shut_down_mark(self):
@@ -153,10 +166,12 @@ class Session(QObject):
 
     # Starting and ending
 
-    def start(self, snapshot=None):
+    def start(self, snapshot=None, patched=False):
         if self.active:
             return
         self.snapshot = snapshot
+        self.with_patches = patched
+        self.patched = []
         self.jobs.clear()
         self.task, self.stop_after = "", False
         self.error, self.messages, self.qmp_buffer = "", b"", b""
@@ -167,7 +182,7 @@ class Session(QObject):
         self.agent.reset()
         self.log.clear()
         self.partial = ""
-        self.debug_found = False
+        self.debug_found = self.car_missing = False
         self.can_shut_down = self.shutting_down = False
         self.decoder.reset()
         self.started_at = time.monotonic()
@@ -179,7 +194,11 @@ class Session(QObject):
         error = ""
         process = None
         try:
-            request = machines.prepare(self.library, self.machine)
+            request = machines.prepare(self.library, self.machine,
+                                       self.with_patches)
+            self.patched = request["patched"]
+            for line in self.patched:
+                self.add_line(f"[Coconut] For this start, {line}")
             if engine.bring_changes(self.library.settings, request["changes"]):
                 self.note.emit("Copied the saved changes from WSL")
             request["paused"] = bool(self.snapshot)
@@ -246,6 +265,13 @@ class Session(QObject):
         self.task = ""
         self.jobs.clear()
         self.agent.reset()
+        if self.with_patches:
+            for name in ("nk", "qspi-patched"):
+                try:
+                    self.library.cache(self.machine, name).unlink(True)
+                except OSError:
+                    pass        # The next start replaces it
+        self.with_patches, self.patched = False, []
         failed = self.error and self.state != STOPPING
         self.state = FAILED if failed else OFF
         self.changed.emit()
@@ -260,7 +286,7 @@ class Session(QObject):
             return
         if self.can_shut_down and not self.shutting_down and \
                 not self.task and \
-                not self.machine.read_only:
+                not self.read_only:
             if self.state == PAUSED:
                 self.execute("cont")
             self.shutting_down = True
@@ -400,6 +426,7 @@ class Session(QObject):
     def connected(self, status, error):
         self.qmp_ready = True
         self.awake.start()
+        self.send_car()
         if self.snapshot and self.state != STOPPING:
             self.load_snapshot(self.snapshot)
         elif self.state != STOPPING:
@@ -409,7 +436,7 @@ class Session(QObject):
     def begin_full_start(self):
         """Without it, the bootloader restores the memory of an earlier start,
         with the drivers of that time"""
-        if self.machine.full_start:
+        if self.machine.full_start or self.with_patches:
             self.full_start_until = time.monotonic() + FULL_START_SECONDS
             self.full_start.start()
 
@@ -492,11 +519,40 @@ class Session(QObject):
         self.execute("qom-get", lambda value, error: reply(value or 0),
                      path=path, property="segments")
 
+    # The car. QEMU has it as an object, too
+
+    @property
+    def car_board(self):
+        """Its description, or None if this model has none"""
+        return self.library.boards.get(self.machine.board, {}).get("car")
+
+    def set_car(self, name, value):
+        """name is one of CAR"""
+        self.car[name] = value
+        if self.qmp_ready and self.car_board and not self.car_missing and \
+                self.state in (STARTING, RUNNING, PAUSED):
+            self.execute("qom-set", self.car_changed,
+                         path=self.car_board["path"], property=name,
+                         value=value)
+
+    def send_car(self):
+        """A new QEMU knows nothing of what was set before"""
+        for name, value in self.car.items():
+            if value != CAR[name]:
+                self.set_car(name, value)
+
+    def car_changed(self, _, error):
+        if error and not self.car_missing:
+            self.car_missing = True
+            self.note.emit("This QEMU build has no car yet. Run "
+                           "scripts/build.sh and start the IHU again")
+            self.changed.emit()
+
     # Snapshots. They are in the files with the changes of all disks
 
     def snapshot_obstacle(self):
         """Why there can be none now, or an empty text"""
-        if self.machine.read_only:
+        if self.read_only:
             return "Snapshots need disks that are not read-only"
         if self.task:
             return self.task

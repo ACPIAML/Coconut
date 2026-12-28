@@ -19,6 +19,8 @@
 | `boards/` | The IHU models, as data. See its [README](../frontend/coconut/boards/README.md) |
 | `images.py` | Recognises dumps and puts disks together |
 | `machines.py` | Saved machines, and what QEMU needs to start one |
+| `nk.py`, `lzx.py` | Read the Windows CE image, and replace files in it |
+| `patched.py` | The window for a start with patched files |
 | `bridge.py` | Runs next to QEMU, with only Python's standard library |
 | `engine.py` | Where QEMU runs: Windows, WSL or Linux |
 | `session.py`, `rfb.py` | A running machine, and its screens |
@@ -27,6 +29,7 @@
 | `wizard.py`, `guide.py`, `editor.py` | The setup of an IHU |
 | `window.py`, `screen.py`, `style.py` | The window |
 | `panel.py`, `log.py` | The side panel, and its page with the boot log. `SidePanel` describes how to add a page |
+| `car.py` | The page to drive the car, with its graphics |
 | `debugger.py`, `memory.py` | The page with memory and registers, and how they are read. This needs a QEMU with `--enable-hmp` |
 
 The tests need Qt, but no dumps. In PowerShell, after `Coconut.cmd` has installed

@@ -28,6 +28,7 @@ the value of the other model.
 | `agent` | `true` if the QEMU board can start `agent/coconut-agent.exe` in Windows CE |
 | `shutdown` | Text in the boot log from which on the IHU can shut down by itself. The QEMU board must then act on `system_powerdown` and end QEMU when the IHU has saved its data. Without it, switching off cuts the power |
 | `debug_board` | Leave out if there is none, else for the **Debug board** tab: QEMU's `device` and the `path` of the object, and `name` and `description` for each of the `switches` and for the `button` |
+| `car` | Leave out if there is none, else for the **Car** tab: the `path` of QEMU's object, which has the properties in `CAR` in `session.py` |
 | `options` | Choices for this model, see below |
 | `guide` | Explains dumps in general while an IHU is added, see below |
 

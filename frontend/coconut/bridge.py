@@ -323,15 +323,18 @@ class Bridge:
         name = self.request.get("changes")
         if not name:
             return plain
-        if "extents" in drive:
-            pieces = [(e["path"] and local_path(e["path"]), e["offset"],
-                       e["bytes"]) for e in drive["extents"]]
-            size = sum(e["bytes"] for e in drive["extents"])
-        else:
-            size = disk_size(path, kind)
-            pieces = [(path, 0, size)]
         folder = changes_folder(name)
-        # Changes only make sense on top of the disk they were made to
+        # Changes only make sense on top of the disk they were made to. That
+        # is another one if files of Windows CE are replaced for one start
+        original = drive.get("original", drive)
+        if "extents" in original:
+            pieces = [(e["path"] and local_path(e["path"]), e["offset"],
+                       e["bytes"]) for e in original["extents"]]
+            size = sum(e["bytes"] for e in original["extents"])
+        else:
+            file = local_path(original["path"])
+            size = disk_size(file, original["format"])
+            pieces = [(file, 0, size)]
         layer = f'{folder}/{drive["name"]}-{fingerprint(pieces)}.qcow2'
         read_only = self.request.get("read_only")
         if not os.path.exists(layer):

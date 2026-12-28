@@ -149,6 +149,9 @@
     "bus": "usb-bus.0",
     "port": "1"
   },
+  "car": {
+    "path": "/machine/car"
+  },
   "debug_board": {
     "device": "volvo-ihu-debug-board",
     "path": "/machine/debug-board",
