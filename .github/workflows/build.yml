@@ -1,0 +1,103 @@
+# Builds and tests Coconut. A tag such as v0.2.0 also makes a draft release,
+# which becomes public when it is published by hand on GitHub.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  test:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -r frontend/requirements.txt
+      - run: python -m unittest
+        working-directory: frontend
+        env:
+          QT_QPA_PLATFORM: offscreen
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - run: bash scripts/install-deps.sh
+      - run: bash scripts/build.sh
+        env:
+          COCONUT_BUILD: ${{ runner.temp }}/qemu
+      - run: $RUNNER_TEMP/qemu/qemu-system-arm -M help | grep volvo
+
+  windows:
+    needs: test
+    runs-on: windows-2025
+    steps:
+      # The source uses the line ends of Linux
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Read the package list
+        id: packages
+        shell: bash
+        run: echo "list=$(tr -s '\r\n' ' ' < packaging/msys2-packages.txt)" >> "$GITHUB_OUTPUT"
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: ${{ steps.packages.outputs.list }}
+      - name: Build QEMU
+        shell: msys2 {0}
+        run: bash scripts/build-windows.sh
+
+      - name: Build the app
+        run: python packaging/build.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Coconut-Windows
+          path: build/dist/Coconut-*
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [windows, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: Coconut-Windows
+          path: files
+      - name: Pack the source, as the licence of QEMU asks for
+        run: |
+          name=Coconut-${GITHUB_REF_NAME#v}-source
+          tar -cJf "files/$name.tar.xz" --exclude=.git --exclude=./files \
+              --transform "s,^\.,$name," .
+          cd files && sha256sum Coconut-* > SHA256SUMS
+      - name: Make a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" files/* --draft
+             --verify-tag --generate-notes --title "Coconut ${GITHUB_REF_NAME#v}"
