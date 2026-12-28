@@ -22,7 +22,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
 from coconut import (agent, bridge, car, debug, debugger, engine, images, log,
                      lzx, machines, memory, nk, package, panel, patched,
-                     session, window,
+                     session, style, window,
                      wizard)
 from coconut.rfb import Rfb
 from coconut.screen import ScreenView
@@ -715,6 +715,28 @@ class FullStartTests(Folder):
         self.session.machine.full_start = False
         self.session.connected({"running": True}, None)
         self.assertFalse(self.session.full_start.isActive())
+
+
+class AppearanceTests(Folder):
+    def test_choice(self):
+        app = QApplication.instance() or QApplication([])
+        self.addCleanup(app.setStyleSheet, app.styleSheet())
+        self.addCleanup(app.setPalette, app.palette())
+        self.addCleanup(style.choose, "system")
+        main = window.Window(machines.Library())
+        system, light, dark = main.appearance_menu.actions()
+        self.assertTrue(system.isChecked())
+        for action, name, colours in ((dark, "dark", style.DARK),
+                                      (light, "light", style.LIGHT)):
+            action.trigger()
+            self.assertIs(style.colours(), colours)
+            self.assertIn(colours["window"], app.styleSheet())
+            self.assertEqual(machines.Library().settings["appearance"], name)
+        system.trigger()
+        self.assertEqual(style.chosen, "system")
+        style.choose("from a newer version")
+        self.assertEqual(style.chosen, "system")
+        main.close()
 
 
 class SnapshotSessionTests(Folder):

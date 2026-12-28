@@ -5,10 +5,10 @@ from pathlib import Path
 import shlex
 import time
 
-from PySide6.QtCore import (QByteArray, QPoint, QRect, QSize, QStandardPaths, Qt,
-                            QTimer, QUrl)
-from PySide6.QtGui import (QColor, QDesktopServices, QFont, QGuiApplication,
-                           QKeySequence, QPainter, QShortcut)
+from PySide6.QtCore import (QByteArray, QPoint, QRect, QSize, QStandardPaths,
+                            Qt, QTimer, QUrl)
+from PySide6.QtGui import (QActionGroup, QColor, QDesktopServices, QFont,
+                           QGuiApplication, QKeySequence, QPainter, QShortcut)
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QInputDialog, QLabel,
                                QLineEdit,
@@ -297,6 +297,24 @@ class Window(QMainWindow):
         row.setContentsMargins(8, 0, 8, 0)
         row.addWidget(settings)
         column.addLayout(row)
+        # With setMenu(), the text would not line up with the button above
+        appearance = QPushButton("Appearance…", objectName="flat")
+        self.appearance_menu = menu = QMenu(appearance)
+        group = QActionGroup(menu)
+        for name, title in (("system", "Same as the system"),
+                            ("light", "Light"), ("dark", "Dark")):
+            action = menu.addAction(title)
+            action.setCheckable(True)
+            action.setChecked(name == style.chosen)
+            action.triggered.connect(
+                lambda _, n=name: self.change_appearance(n))
+            group.addAction(action)
+        appearance.clicked.connect(lambda: menu.popup(
+            appearance.mapToGlobal(QPoint(0, -menu.sizeHint().height()))))
+        row = QHBoxLayout()
+        row.setContentsMargins(8, 0, 8, 0)
+        row.addWidget(appearance)
+        column.addLayout(row)
         outer.addWidget(side)
 
         self.pages = QStackedWidget()
@@ -429,6 +447,12 @@ class Window(QMainWindow):
     def change_scheme(self):
         style.apply(QApplication.instance(), self.library.folder)
         self.restyle()
+
+    def change_appearance(self, name):
+        style.choose(name)
+        self.change_scheme()
+        self.library.settings["appearance"] = name
+        self.attempt(self.library.save_settings)
 
     def restyle(self):
         self.setWindowIcon(style.icon("coconut"))

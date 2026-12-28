@@ -94,6 +94,8 @@ QComboBox QAbstractItemView, QMenu { background: %(panel)s;
     selection-background-color: %(chosen)s; selection-color: %(text)s; }
 QMenu::item { padding: 6px 28px 6px 12px; border-radius: 4px; }
 QMenu::item:selected { background: %(chosen)s; }
+QMenu::indicator { width: 12px; height: 12px; margin-left: 8px; }
+QMenu::indicator:checked { image: url(%(tick)s); }
 QMenu::item:disabled { color: %(soft)s; }
 QMenu::separator { height: 1px; background: %(line)s; margin: 4px 6px; }
 #snapshots { background: %(panel)s; border: 1px solid %(line)s;
@@ -164,7 +166,22 @@ ICONS = {
 }
 
 
+SCHEMES = {"system": Qt.ColorScheme.Unknown, "light": Qt.ColorScheme.Light,
+           "dark": Qt.ColorScheme.Dark}
+chosen = "system"
+
+
+def choose(name):
+    """One of SCHEMES. Unknown names can come from a newer version"""
+    global chosen
+    chosen = name if name in SCHEMES else "system"
+    # Also for the title bar and the system's own dialogs
+    QGuiApplication.styleHints().setColorScheme(SCHEMES[chosen])
+
+
 def colours():
+    if chosen != "system":
+        return DARK if chosen == "dark" else LIGHT
     dark = QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
     return DARK if dark else LIGHT
 
@@ -199,7 +216,8 @@ def apply(app, folder):
     for name, drawing, key in (("arrow", "down", "soft"),
                                ("left", "left", "text"),
                                ("right", "right", "text"),
-                               ("check", "check", "on_accent")):
+                               ("check", "check", "on_accent"),
+                               ("tick", "check", "accent")):
         path = folder / "cache" / f"{name}-{c[key][1:]}.svg"
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)

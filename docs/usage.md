@@ -100,6 +100,9 @@ hold it for a long press. With `scripts/run.sh`, it is the Home key.
 The home screen appears after about a minute and a half. Some applications need
 longer.
 
+Coconut is light or dark like your system. **Appearance** at the bottom left
+changes that. The screen of the IHU itself stays as it is.
+
 Your IHUs are saved in `%LOCALAPPDATA%\Coconut`, or `~/.local/share/coconut` on
 Linux. Set
 `COCONUT_HOME` to use another folder.

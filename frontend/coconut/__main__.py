@@ -20,6 +20,7 @@ def main():
     font.setPointSizeF(10)
     app.setFont(font)
     library = machines.Library()
+    style.choose(library.settings.get("appearance"))
     style.apply(app, library.folder)
     if INSTALLED:
         FIRMWARE.mkdir(exist_ok=True)
