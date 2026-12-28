@@ -118,6 +118,42 @@ outside of the partitions. Software updates have them as `FG_PCM.bin`:
 Sounds are 48 kHz, 16-bit stereo. Number N plays entry N - 1, counted from 0
 (inferred: the program of the sound processor is not available).
 
+## Network
+
+The IHU is 198.18.34.1/16 on the car's Ethernet: the chip's Ethernet controller
+and a LAN9303 switch, which is set up over I2C (channel 2, address 0x0a). The
+VCM, 198.18.32.1, is the gateway and name server. The two exchange messages on
+UDP port 50000, with numbers in big endian:
+
+| Offset | Contents |
+|---|---|
+| 0 | u16 service, u16 operation. The service is 0xa0 + the operation's high byte |
+| 4 | u32 length of what follows |
+| 8 | u32 handle. An answer has that of the request |
+| 12 | u8 version (2) |
+| 13 | u8 type: 0 request, 1 set without answer, 2 set, 3 request for notifications, 4 response, 5 notification, 6 cyclic notification, 0xe0 error, 0x70 acknowledgement |
+| 14 | u8 1 if the data is not encoded, u8 0 |
+| 16 | Data in ASN.1 PER, unaligned |
+
+Both sides acknowledge every message. Without an answer, a request is sent three
+times. Once per second, both send operation 0xff01 to 198.18.255.255, with 1 (VCM)
+or 3 (IHU) as the first byte of the data.
+
+`Telematics.exe` has a table with the names of all operations. The emulated VCM
+knows these, and only acknowledges others:
+
+| Operation | Name | Data of the response |
+|---|---|---|
+| 0x030a | ConnectivityStatus | 1 bit: connected |
+| 0x030f | CurrentInternetSource | 8 bits, 0 to 3 |
+| 0x0400 | WLANMode | Extension bit, 2 bits: 1 uses a Wi-Fi network |
+| 0x040d | WLANSTAStatus | Mode, connection, and the networks with signal and security |
+| 0x0b01 | DownloadStatus | Extension bit, bit for a list, 2 bits of status |
+
+What the values of CurrentInternetSource and DownloadStatus mean is unknown. The
+VCM always answers 0. The recordings in
+<https://github.com/sls13n/vcm-simulator> helped to work this out.
+
 ## What the emulator replaces
 
 - **Graphics**: the PowerVR GPU is not emulated. The functions of the EGL and

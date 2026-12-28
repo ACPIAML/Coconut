@@ -14,6 +14,8 @@
 #         the PC's speakers are used if WSL has access to them
 #   USB   image of a USB stick to plug in, a FAT32 disk in raw format. The IHU
 #         can write to it, unless USB_READONLY=1 is set
+#   INTERNET  1 to let the IHU use the PC's internet connection. It may contact
+#         Volvo's servers. Off by default
 #   CHANGES  folder that keeps what the guest writes, which is needed for
 #         snapshots. By default it is lost on exit
 #   LOG   file for a list of the accesses to hardware that is not emulated. It
@@ -136,11 +138,18 @@ if [[ -n ${USB:-} ]]; then
              -device usb-storage,bus=usb-bus.0,port=1,drive=stick)
 fi
 
+network=()
+if [[ ${INTERNET:-0} != 0 ]]; then
+    # The addresses are those that hw/arm/volvo_ihu_vcm.c expects
+    network=(-netdev "user,id=net,net=198.18.0.0/16,host=198.18.32.2,dns=198.18.32.3"
+             -global volvo-ihu-vcm.internet=net)
+fi
+
 log=()
 if [[ -n ${LOG:-} ]]; then
     log=(-d unimp,guest_errors -D "$LOG")
 fi
 
 exec "$build/qemu-system-arm" -M volvo-ihu -display "$ui" -audio "$audio" \
-    "${drives[@]}" \
+    "${drives[@]}" "${network[@]}" \
     -serial mon:stdio "${log[@]}" "$@"

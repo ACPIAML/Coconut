@@ -20,6 +20,7 @@ and on Linux.
 | ✅ | Sound, hard disk, USB sticks |
 | ✅ | Running your own programs and app packages in the IHU |
 | ✅ | Snapshots: save the running IHU, and go on from there in seconds |
+| ✅ | Internet over the PC, shown as Wi-Fi. Off by default. No online app has been tried yet |
 | ❌ | Navigation: needs the map partition of the hard disk, which has not been dumped yet |
 | ❌ | Phone calls and microphone. Bluetooth finds no devices |
 | ❌ | The FM radio is silent, and music from a USB stick does not start |

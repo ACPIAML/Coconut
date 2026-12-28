@@ -43,6 +43,7 @@ The QEMU machine is `volvo-ihu`: 2 to 4 Cortex-A15 cores and 4 GB of memory.
 | DMA, timers | `dma/rcar_dmac.c`, `timer/rcar_tmu.c` |
 | Display output | `display/rcar_du.c` |
 | Sound output | `audio/rcar_sound.c` |
+| Ethernet, with its switch | `net/rcar_ether.c`, `net/lan9303.c` |
 | Core start, power | `misc/rcar_cpuctl.c`, `misc/rcar_sysc.c` |
 
 ## What is imitated
@@ -58,6 +59,7 @@ real ones do. Their files are in `qemu/hw/arm/`.
 | Debug board | `volvo_ihu_debug.c`, only answers while it is connected. Its USB controller has registers but does nothing |
 | Display and touch panel | `volvo_ihu_display.c` turns the mouse into touches, and the Home key into the home button |
 | Sound processor | `volvo_ihu_dsp.c` plays the clicks from the eMMC |
+| VCM (mobile data, Wi-Fi) | `volvo_ihu_vcm.c` answers the first questions of the IHU and is its way to the internet |
 | Bluetooth | `volvo_ihu_bt.c` can be set up, but finds no device |
 | 2D engine, MediaLB | `display/rcar_2dg.c` and `misc/rcar_mlb.c` in `qemu/hw/`. They draw and transfer nothing |
 | Everything else | `qemu/hw/misc/rcar_regbank.c` returns what was last written |

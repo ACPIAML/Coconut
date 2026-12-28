@@ -82,7 +82,7 @@ everything at the end.
 | Key | Action |
 |---|---|
 | Ctrl+N | Add an IHU |
-| Ctrl+E | Edit it: dumps, read-only disks, graphics, sound, processor cores |
+| Ctrl+E | Edit it: dumps, read-only disks, graphics, sound, processor cores, internet |
 | F2 | Rename it |
 | F5 | Start |
 | F6 | Pause |
@@ -198,6 +198,7 @@ bash scripts/run.sh
 | `UI` | `sdl` for a window, or `none` |
 | `GPU` | `host` for the graphics card, or `software` |
 | `AUDIO` | A QEMU audio driver such as `pa`, or `none` |
+| `INTERNET` | `1` to let the IHU use the internet. It may contact Volvo's servers |
 | `CHANGES` | Folder that keeps what the IHU writes, needed for snapshots |
 | `LOG` | File for a list of accesses to hardware that is not emulated |
 

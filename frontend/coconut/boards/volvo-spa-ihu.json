@@ -195,6 +195,28 @@
           ]
         }
       ]
+    },
+    {
+      "id": "internet",
+      "name": "Internet",
+      "description": "The IHU may contact Volvo's servers.",
+      "default": "off",
+      "choices": [
+        {
+          "id": "off",
+          "name": "Off"
+        },
+        {
+          "id": "on",
+          "name": "On, as Wi-Fi",
+          "args": [
+            "-netdev",
+            "user,id=net,net=198.18.0.0/16,host=198.18.32.2,dns=198.18.32.3",
+            "-global",
+            "volvo-ihu-vcm.internet=net"
+          ]
+        }
+      ]
     }
   ],
   "guide": {
