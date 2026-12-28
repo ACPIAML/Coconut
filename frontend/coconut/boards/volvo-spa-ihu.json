@@ -1,0 +1,235 @@
+{
+  "name": "Volvo SPA+ IHU",
+  "description": "Mitsubishi Electric, Renesas R-Car H2, Windows Embedded Compact 7",
+  "machine": "volvo-ihu",
+  "screens": [
+    {
+      "name": "Centre display",
+      "width": 768,
+      "height": 1024,
+      "button": {
+        "name": "Home",
+        "key": "home"
+      }
+    }
+  ],
+  "storage": [
+    {
+      "id": "qspi",
+      "name": "QSPI flash",
+      "kind": "qspi",
+      "interface": "mtd",
+      "size": 4194304,
+      "required": true,
+      "pair_with": "emmc",
+      "missing": "Nothing starts without it",
+      "guide": {
+        "intro": "A 4 MB chip with the bootloader.",
+        "pictures": [
+          {
+            "file": "unit.svg",
+            "highlight": "qspi"
+          },
+          {
+            "file": "qspi-check.svg",
+            "caption": "The start of a good dump. The other letter order from 0x10000 on is normal."
+          }
+        ],
+        "get": [
+          {
+            "title": "Read it through the flash driver of Windows CE",
+            "text": "Do not access the controller directly, as the system uses it too."
+          },
+          {
+            "title": "Keep the bytes as they are",
+            "text": "Do not swap or convert them, even if text looks scrambled."
+          },
+          {
+            "title": "Or use a flash programmer",
+            "text": "Not tested with Coconut. Check the voltage of the chip first: the wrong one destroys it."
+          }
+        ],
+        "checks": [
+          "Exactly 4,194,304 bytes",
+          "ECEC at 0x40 and CECE at 0x10040",
+          "Read in the same session as the eMMC. If not, Coconut adjusts a copy, which often works"
+        ]
+      }
+    },
+    {
+      "id": "emmc",
+      "name": "eMMC",
+      "kind": "emmc",
+      "interface": "sd",
+      "size": 6878658560,
+      "partitions": {
+        "1": "SD: settings and data",
+        "2": "SD2: applications, copy 1",
+        "3": "Applications, copy 2",
+        "4": "SD3: speech data"
+      },
+      "missing": "Without it only the bootloader runs",
+      "guide": {
+        "intro": "A 6.4 GB chip with Windows CE, the applications and settings.",
+        "pictures": [
+          {
+            "file": "unit.svg",
+            "highlight": "emmc"
+          },
+          {
+            "file": "emmc-map.svg",
+            "caption": "Windows CE comes after the last partition, so copy the whole chip."
+          }
+        ],
+        "get": [
+          {
+            "title": "Find the right disk",
+            "text": "In Windows CE, it is the store with 13,434,880 sectors of 512 bytes. Its DSK number can change."
+          },
+          {
+            "title": "Read the whole device",
+            "text": "From the first to the last sector, not by partition. Open it for reading only."
+          },
+          {
+            "title": "Split it if necessary",
+            "text": "Pieces of 1 GB make seven files, EMMC.img.000 to .006. Keep them in one folder and choose the first."
+          }
+        ],
+        "checks": [
+          "6,878,658,560 bytes, all pieces together",
+          "The folder APL on partition 2 or 3"
+        ],
+        "tip": "If a partition is damaged or empty, choose a separate dump for it under “Replace partitions”."
+      }
+    },
+    {
+      "id": "hdd",
+      "name": "Hard disk",
+      "kind": "hdd",
+      "interface": "ide",
+      "missing": "Without it, maps and some programs are missing",
+      "guide": {
+        "intro": "Maps, voice recognition, the browser and personal data.",
+        "pictures": [
+          {
+            "file": "unit.svg",
+            "highlight": "hdd"
+          },
+          {
+            "file": "hdd-folders.svg",
+            "caption": "Coconut can make a disk from copied folders. Missing ones stay empty."
+          }
+        ],
+        "get": [
+          {
+            "title": "Leave the disk in the unit",
+            "text": "It may be locked with a password that only the unit knows. Do not try to remove the lock: that can make the disk unusable."
+          },
+          {
+            "title": "Best: read the whole disk",
+            "text": "This keeps everything, but takes longest and needs an equally large drive."
+          },
+          {
+            "title": "Easier: copy the files",
+            "text": "Copy \\HDD into a folder HDD1, \\HDD2 into HDD2 and so on up to HDD9. Then choose “Make a disk from folders”."
+          }
+        ],
+        "checks": [
+          "Navigation needs HDD2 with MAP_DATA",
+          "Voice recognition needs HDD1",
+          "The media player needs HDD4 and HDD9, even if empty"
+        ]
+      },
+      "builder": "hdd-folders"
+    }
+  ],
+  "agent": true,
+  "shutdown": "Shutdown Seq Guard End",
+  "usb": {
+    "bus": "usb-bus.0",
+    "port": "1"
+  },
+  "debug_board": {
+    "device": "volvo-ihu-debug-board",
+    "path": "/machine/debug-board",
+    "switches": [
+      {
+        "name": "Switch 1",
+        "description": "Downloads also write the backup copy."
+      },
+      {
+        "name": "Switch 2",
+        "description": "Changes a setting of the display link."
+      }
+    ],
+    "button": {
+      "name": "Force button",
+      "description": "If pressed at start, the IHU waits for a USB download, which is not supported yet, and does not start Windows CE."
+    }
+  },
+  "options": [
+    {
+      "id": "cores",
+      "name": "Processor cores",
+      "description": "Fewer free up your PC, but slow down the IHU.",
+      "default": "4",
+      "choices": [
+        {
+          "id": "4",
+          "name": "4, as in the car"
+        },
+        {
+          "id": "3",
+          "name": "3",
+          "args": [
+            "-smp",
+            "3"
+          ]
+        },
+        {
+          "id": "2",
+          "name": "2",
+          "args": [
+            "-smp",
+            "2"
+          ]
+        }
+      ]
+    }
+  ],
+  "guide": {
+    "intro": "Dumps are copies of the three storage devices of a real IHU.",
+    "pictures": [
+      {
+        "file": "unit.svg",
+        "caption": "How the parts are connected."
+      },
+      {
+        "file": "dump-route.svg",
+        "caption": "From the car to this PC. Nothing is written to the unit."
+      }
+    ],
+    "get": [
+      {
+        "title": "Run your own program on the unit",
+        "text": "Its menus cannot copy the storage, so you need a way to start a Windows CE program."
+      },
+      {
+        "title": "Use a dump program that only reads",
+        "text": "Coconut does not include one. The dumping guide describes how to build it."
+      },
+      {
+        "title": "Prepare a USB drive",
+        "text": "16 GB is enough for the flash and eMMC. Check the size of the hard disk on the unit, as it is not known. FAT32 needs files split below 4 GB, named .000, .001 and so on."
+      },
+      {
+        "title": "Read everything in one session",
+        "text": "The flash and eMMC must match, so do not update the software in between. Reading can take hours: park the car and connect a battery charger."
+      },
+      {
+        "title": "Copy the files into one folder on this PC",
+        "text": "Then choose “Search a folder”. File names do not matter."
+      }
+    ]
+  }
+}

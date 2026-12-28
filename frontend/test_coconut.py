@@ -1,0 +1,838 @@
+"""Tests that need neither dumps nor QEMU: python -m unittest discover frontend"""
+import io
+import json
+import os
+from pathlib import Path
+import struct
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+import zipfile
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+from PySide6.QtWidgets import QApplication, QWidget
+
+from coconut import (agent, bridge, debug, engine, images, log, machines,
+                     package, panel, session, window, wizard)
+from coconut.rfb import Rfb
+from coconut.screen import ScreenView
+
+
+def boot_sector(sectors, name=b"APL        "):
+    """A FAT32 partition with one directory, 8 sectors before its data"""
+    disk = bytearray(sectors * 512)
+    struct.pack_into("<BHB", disk, 13, 1, 4, 2)
+    struct.pack_into("<I", disk, 32, sectors)
+    struct.pack_into("<I", disk, 36, 2)
+    struct.pack_into("<I", disk, 44, 2)
+    disk[82:87] = b"FAT32"
+    disk[510:512] = b"\x55\xaa"
+    disk[8 * 512:8 * 512 + 12] = name + b"\x10"
+    return bytes(disk)
+
+
+class Folder(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        patch = mock.patch.dict(os.environ, COCONUT_HOME=folder.name)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def write(self, name, data):
+        path = self.folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return str(path)
+
+
+class ImageTests(Folder):
+    def disk(self):
+        data = bytearray(os.urandom(200 * 512))
+        data[446:512] = bytes(64) + b"\x55\xaa"
+        struct.pack_into("<B3x2I", data, 450, 11, 40, 60)
+        struct.pack_into("<B3x2I", data, 466, 11, 100, 50)
+        return bytes(data)
+
+    def test_pieces_and_replacement(self):
+        data = self.disk()
+        for i in range(3):
+            self.write(f"d.img.00{i}", data[i * 40000:(i + 1) * 40000]
+                       if i < 2 else data[80000:])
+        part = boot_sector(50)
+        with images.Image.open(self.folder / "d.img.000") as disk, \
+                images.Image.open(self.write("p", part)) as other:
+            self.assertEqual(disk.read(disk.size), data)
+            table = images.partition_table(data[:512])
+            with disk.replace(table[0], other) as result:
+                want = data[:40 * 512] + part + bytes(5120) + data[51200:]
+                self.assertEqual(result.read(result.size), want)
+                result.seek(39 * 512 + 7)
+                self.assertEqual(result.read(1000), want[19975:20975])
+            with self.assertRaises(images.ImageError):
+                disk.replace(table[1], images.Image.open(
+                    self.write("big", bytes(51 * 512))))
+
+    def test_identify(self):
+        flash = bytearray(images.QSPI_SIZE)
+        flash[0x40:0x44], flash[0x10040:0x10044] = b"ECEC", b"CECE"
+        info = images.identify(self.write("x", flash))
+        self.assertEqual((info.kind, info.problem), ("qspi", ""))
+        flash[0x10040:0x10044] = b"ECEC"
+        self.assertIn("byte order",
+                      images.identify(self.write("x", flash)).problem)
+        info = images.identify(self.write("p", boot_sector(50)))
+        self.assertEqual((info.kind, info.detail),
+                         ("partition", "IHU applications"))
+        cut = images.identify(self.write("p", boot_sector(50)[:20000]))
+        self.assertIn("Incomplete", cut.problem)
+        self.assertEqual(images.identify(self.write("d", self.disk())).kind,
+                         "hdd")
+        self.assertIsNone(images.identify(self.write("e", b"")))
+        self.assertIsNone(images.identify(self.write("t", b"text" * 500)))
+
+
+class MachineTests(Folder):
+    def board(self, file, **values):
+        self.write(f"boards/{file}.json", json.dumps(values).encode())
+
+    def test_boards(self):
+        self.board("mine", based_on="volvo-spa-ihu", name="Mine",
+                   storage=[{"id": "hdd", "removed": True},
+                            {"id": "emmc", "size": 5}])
+        self.board("loop", based_on="loop", name="Loop")
+        self.write("boards/bad.json", b"{")
+        boards, problems = machines.load_boards()
+        self.assertEqual(set(boards), {"volvo-spa-ihu", "mine"})
+        self.assertEqual(len(problems), 2)
+        slots = {s["id"]: s for s in boards["mine"]["storage"]}
+        self.assertEqual(set(slots), {"qspi", "emmc"})
+        self.assertEqual((slots["emmc"]["size"], slots["emmc"]["kind"]),
+                         (5, "emmc"))
+        self.assertEqual(boards["mine"]["machine"], "volvo-ihu")
+
+    def test_options_and_library(self):
+        self.board("b", name="B", machine="m", options=[{
+            "id": "o", "name": "O", "default": "1", "choices": [
+                {"id": "1", "name": "1"},
+                {"id": "2", "name": "2", "args": ["-smp", "2"]}]}])
+        library = machines.Library()
+        for _ in range(2):
+            library.save(machines.Machine(library.new_id("Å car"), "Å car",
+                                          "b", options={"o": "2"},
+                                          arguments="-x 'a b'"))
+        again = machines.Library()
+        self.assertEqual(len(again.machines), 2)
+        request = machines.prepare(again, again.machines[0])
+        self.assertEqual(request["args"], ["-smp", "2", "-x", "a b"])
+        # For files that the board looks for itself
+        again.remove(again.machines[0])
+        self.assertEqual(len(machines.Library().machines), 1)
+
+    def test_names_and_debugger(self):
+        library = machines.Library()
+        self.assertEqual(library.new_name("Car"), "Car")
+        self.board("b", name="B", machine="m")
+        library = machines.Library()
+        machine = machines.Machine("a", "Car", "b", debug_wait=True)
+        library.save(machine)
+        self.assertEqual(library.new_name("car"), "car 2")
+        self.assertEqual(machines.prepare(library, machine)["args"], [])
+        machine.debug_port = 1234
+        self.assertEqual(machines.prepare(library, machine)["args"],
+                         ["-gdb", "tcp:127.0.0.1:1234", "-S"])
+
+    def test_disk_folders(self):
+        for name in ("HDD10", "hdd3", "HDD1", "Other"):
+            (self.folder / "d" / name).mkdir(parents=True)
+        self.assertEqual(machines.disk_folders(self.folder / "d"),
+                         ["HDD1", "HDD3"])
+
+    def test_disk_builder(self):
+        """The empty disk gets no source, and the other one does"""
+        self.app = QApplication.instance() or QApplication([])
+        fake = SimpleNamespace(library=SimpleNamespace(settings={
+            "engine": "wsl"}))
+        for source, empty in ((None, True), (self.folder, False)):
+            builder = wizard.DiskBuilder(fake)
+            with mock.patch.object(wizard, "QProcess") as process:
+                builder.build(source, self.folder / "new.qcow2", ["HDD1"])
+            arguments = process.return_value.start.call_args[0][1]
+            script = next(a for a in arguments if "exec python3" in a)
+            self.assertEqual("--empty" in script, empty)
+            self.assertFalse(builder.empty_button.isEnabled())
+
+    @unittest.skipUnless(engine.WINDOWS, "Windows only")
+    def test_disk_builder_windows(self):
+        self.app = QApplication.instance() or QApplication([])
+        fake = SimpleNamespace(library=SimpleNamespace(settings={
+            "engine": "windows"}))
+        builder = wizard.DiskBuilder(fake)
+        done = []
+        builder.built.connect(done.append)
+        builder.build(None, self.folder / "new.qcow2")
+        self.assertTrue(builder.process.waitForFinished(20000))
+        self.app.processEvents()
+        self.assertEqual(done, [str(self.folder / "new.qcow2")])
+
+    def test_guides(self):
+        """All pictures of the models exist, and names cannot leave the
+        folder"""
+        for board in machines.load_boards()[0].values():
+            for entry in (board, *board["storage"]):
+                for picture in entry.get("guide", {}).get("pictures", []):
+                    self.assertTrue(machines.picture_path(picture["file"]),
+                                    picture["file"])
+        self.assertIsNone(machines.picture_path("../volvo-spa-ihu.json"))
+
+    def test_missing_flash(self):
+        library = machines.Library()
+        machine = machines.Machine("a", "A", "volvo-spa-ihu")
+        with self.assertRaisesRegex(machines.SetupError, "QSPI flash"):
+            machines.prepare(library, machine)
+
+
+class EngineTests(Folder):
+    @unittest.skipUnless(engine.WINDOWS, "Windows only")
+    def test_choice(self):
+        with mock.patch.object(engine, "FOLDER", self.folder):
+            self.assertFalse(engine.native({}))         # Not built
+            (self.folder / "qemu-system-arm.exe").touch()
+            self.assertTrue(engine.native({}))
+            self.assertFalse(engine.native({"engine": "wsl"}))
+            self.assertEqual(engine.build_folder({}), str(self.folder))
+
+    def test_new_disk(self):
+        import make_hdd
+        output = io.BytesIO()
+        disk = make_hdd.Qcow2(output)
+        disk.truncate(3 << 30)
+        for position, data in ((0, b"start"), (0xFFFE, b"across"),
+                               ((3 << 30) - 4, b"last"), (1, b"T")):
+            disk.seek(position)
+            disk.write(data)
+        disk.finish()
+        file = output.getvalue()
+        size, = struct.unpack_from(">Q", file, 24)
+        count, first = struct.unpack_from(">IQ", file, 36)
+        self.assertEqual((size, count), (3 << 30, 6))
+
+        def read(position, length):
+            table, = struct.unpack_from(
+                ">Q", file, first + (position >> 29) * 8)
+            place, = struct.unpack_from(
+                ">Q", file, (table & ~(1 << 63)) +
+                (position >> 16 & 0x1FFF) * 8)
+            place = (place & ~(1 << 63)) + (position & 0xFFFF)
+            return file[place:place + length]
+        self.assertEqual(read(0, 5), b"sTart")
+        self.assertEqual(read(0xFFFE, 2) + read(0x10000, 4), b"across")
+        self.assertEqual(read((3 << 30) - 4, 4), b"last")
+
+
+class ChangesTests(Folder):
+    """Where the IHU's writes go"""
+
+    def setUp(self):
+        super().setUp()
+        self.dump = self.write("emmc", bytes(4096))
+        self.notes = []
+        for name, value in (("local_path", lambda path: path),
+                            ("CHANGES", str(self.folder / "changes"))):
+            patch = mock.patch.object(bridge, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def option(self, **request):
+        b = bridge.Bridge(request, str(self.folder))
+        b.tell = lambda note: self.notes.append(note)
+        return b.drive_option({"name": "emmc", "interface": "sd",
+                               "path": self.dump, "format": "raw"})
+
+    def layers(self):
+        return sorted((self.folder / "changes").glob("*/*"))
+
+    def test_kept(self):
+        first = self.option(changes="a")
+        self.assertNotIn("snapshot", first)
+        layer, = self.layers()
+        data = layer.read_bytes()
+        self.assertEqual(data[:4], b"QFI\xfb")
+        self.assertEqual(struct.unpack_from(">Q", data, 24)[0], 4096)
+        layer.write_bytes(data + b"written")
+        self.assertEqual(self.option(changes="a"), first)
+        self.assertTrue(layer.read_bytes().endswith(b"written"))
+        self.assertEqual(self.option(changes="a", read_only=True),
+                         first + ",snapshot=on")
+        self.assertEqual(self.notes, [])
+
+    def test_other_dump(self):
+        """Changes are not applied to a disk they were not made to"""
+        first = self.option(changes="a")
+        self.write("emmc", b"1" + bytes(4095))
+        self.assertNotEqual(self.option(changes="a"), first)
+        self.assertEqual(len(self.notes), 1)
+        self.assertEqual(len(self.layers()), 2)
+        self.write("emmc", bytes(4096))
+        self.assertEqual(self.option(changes="a"), first)
+
+    def test_read_only_leaves_nothing(self):
+        self.assertIn("snapshot=on", self.option(changes="a", read_only=True))
+        self.assertEqual(self.layers(), [])
+
+    def test_names(self):
+        for name in ("", "..", "a/b"):
+            with self.assertRaises(bridge.StartError):
+                bridge.changes_folder(name)
+        library = machines.Library()
+        machine = machines.Machine("a", "A", "volvo-spa-ihu")
+        self.assertRegex(library.changes(machine), r"^a-[0-9a-f]{8}$")
+        self.assertFalse(machine.read_only)
+
+    def qcow2(self, path, names):
+        """A file with a table as QEMU writes it"""
+        header = bytearray(104)
+        struct.pack_into(">IQ", header, 60, len(names), 104)
+        table = b""
+        for i, name in enumerate(names):
+            entry = struct.pack(">QIHHIIQII", 0, 0, 1, len(name.encode()),
+                                1000 + i, 0, 0, 0, 24) + struct.pack(">3Q", 5 << 32, 0, 0)
+            entry += b"%d" % (i + 1) + name.encode()
+            table += entry + bytes(-len(entry) % 8)
+        self.write(path, bytes(header) + table)
+
+    def test_snapshots(self):
+        self.assertEqual(bridge.list_snapshots(str(self.folder / "no")), [])
+        self.qcow2("c/emmc-old.qcow2", [])
+        os.utime(self.folder / "c/emmc-old.qcow2", (1, 1))
+        self.qcow2("c/emmc-new.qcow2", ["one", "zwölf", "only here"])
+        self.qcow2("c/qspi-1.qcow2", ["one", "zwölf"])
+        folder = str(self.folder / "c")
+        bridge.keep_details(folder, "one", {"a": 1})
+        self.assertEqual(bridge.list_snapshots(folder), [
+            {"name": "zwölf", "time": 1001, "size": 5 << 32, "details": {}},
+            {"name": "one", "time": 1000, "size": 5 << 32,
+             "details": {"a": 1}}])
+        self.option(changes="a")        # A new file has none
+        self.assertEqual(bridge.snapshot_table(self.layers()[0]), {})
+
+
+class RfbTests(unittest.TestCase):
+    def test_session_in_any_pieces(self):
+        pixels = [os.urandom(4 * 3 * 4), os.urandom(2 * 1 * 4)]
+        stream = (b"RFB 003.008\n\1\1" + bytes(4) +
+                  struct.pack(">HH16xI", 4, 3, 2) + b"ab" +
+                  struct.pack(">BxHHHHHi", 0, 1, 0, 0, 4, 3, 0) + pixels[0] +
+                  struct.pack(">BxHHHHHi", 0, 1, 1, 2, 2, 1, 0) + pixels[1])
+        want = bytearray(pixels[0])
+        want[36:44] = pixels[1]
+        for size in (1, 7, len(stream)):
+            sent, updates = [], []
+            rfb = Rfb(sent.append, lambda *_: None, lambda: updates.append(1))
+            for i in range(0, len(stream), size):
+                rfb.feed(stream[i:i + size])
+            self.assertEqual(rfb.pixels, want)
+            self.assertEqual(len(updates), 2)
+            self.assertEqual(sent[-1][:2], b"\3\1")
+        rfb.feed(struct.pack(">BxHHHHHi", 0, 1, 0, 0, 8, 2, -223))
+        self.assertEqual((rfb.width, rfb.height, len(rfb.pixels)), (8, 2, 64))
+        self.assertEqual(sent[-1][:2], b"\3\0")
+
+
+MANIFEST = """[Common]
+PackageID = 0x000000f4 ; its number
+ApplicationVersion = 7
+ApplicationName = "An app"
+ViewProcessName = "App.exe"
+IconPath = "art\\icon.png"
+[ApplicationNameDUTCH]
+ApplicationName = "Een app"
+"""
+
+
+class PackageTest(Folder):
+    def zip(self, files):
+        path = self.folder / "app.zip"
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            for name, data in files.items():
+                z.writestr(name, data)
+        return path
+
+    def test_zip_with_a_folder(self):
+        data = MANIFEST.encode("utf-16")
+        found, = package.load(self.zip({
+            "x/ManifestFile.ini": data, "x/App.exe": b"MZ",
+            "x/art/icon.png": b"i", "x/old.vbf": b"v", "readme.txt": b"r"}))
+        self.assertEqual((found.id, found.name, found.version, found.program),
+                         ("0x000000F4", "An app", "7", "App.exe"))
+        with zipfile.ZipFile(io.BytesIO(found.archive())) as z:
+            self.assertEqual(z.namelist(), ["App.exe", "ManifestFile.ini",
+                                            "art/", "art/icon.png"])
+            self.assertEqual(z.read("ManifestFile.ini"), data)
+
+    def test_folder(self):
+        for name, data in (("ManifestFile.ini", MANIFEST.encode()),
+                           ("App.exe", b"MZ"), ("art/icon.png", b"i")):
+            self.write(name, data)
+        self.assertTrue(package.is_package(self.folder))
+        self.assertEqual(package.load(self.folder)[0].id, "0x000000F4")
+
+    def test_several_and_broken(self):
+        one = {"ManifestFile.ini": MANIFEST, "App.exe": "", "art/icon.png": ""}
+        self.assertEqual(len(package.load(self.zip(
+            {f"{top}/{name}": data for top in "ab"
+             for name, data in one.items()}))), 2)
+        for change in ({"ManifestFile.ini": MANIFEST.replace("0x", "")},
+                       {"ManifestFile.ini": "[Common]"},
+                       {"b\u00e9.txt": ""}):
+            with self.assertRaises(package.PackageError):
+                package.load(self.zip({**one, **change}))
+        del one["art/icon.png"]
+        with self.assertRaisesRegex(package.PackageError, "icon.png"):
+            package.load(self.zip(one))
+
+
+class AgentTest(Folder):
+    """With a guest that is played by the test"""
+
+    def setUp(self):
+        super().setUp()
+        self.sent, self.lines, self.notes = [], [], []
+        self.agent = agent.Agent(self.sent.append)
+        self.agent.printed.connect(self.lines.append)
+        self.agent.note.connect(self.notes.append)
+        self.event(agent.EV_HELLO, agent.u32(1))
+
+    def event(self, kind, data):
+        self.agent.feed(agent.HEAD.pack(len(data), 0, kind) + data)
+
+    def answer(self, code=0, data=b""):
+        """Reply to the last request, in two pieces, and return it"""
+        size, name, operation = agent.HEAD.unpack_from(self.sent[-1])
+        body = self.sent[-1][agent.HEAD.size:]
+        self.assertEqual(size, len(body))
+        reply = agent.HEAD.pack(len(data), name, code) + data
+        self.agent.feed(reply[:5])
+        self.agent.feed(reply[5:])
+        return operation, body
+
+    def test_run(self):
+        exe = bytearray(512)
+        exe[:2], exe[60], exe[128:132] = b"MZ", 128, b"PE\0\0"
+        struct.pack_into("<H", exe, 132, 0x1c2)
+        struct.pack_into("<H", exe, 128 + 92, 9)
+        path = self.write("a.exe", bytes(exe))
+        self.assertIsNone(agent.program_problem(path))
+        program, files = agent.selection([path])
+        self.assertTrue(self.agent.run(files, program, "x y"))
+        done = [self.answer()[0] for _ in range(6)]
+        self.assertEqual(done, [agent.MKDIR] * 3 + [agent.WRITE] +
+                         [agent.MKDIR] * 2)
+        # What it prints may arrive before the answer that it was started
+        self.event(agent.EV_DEBUG, agent.u32(5) + agent.text("hi\nthe"))
+        self.assertEqual(self.answer(0, agent.u32(5))[0], agent.RUN)
+        self.assertFalse(self.agent.busy)
+        self.event(agent.EV_CRASH, agent.u32(5, 0xc0000005, 0x11028, 0x10000,
+                                             4))
+        self.event(agent.EV_EXIT, agent.u32(5, 1))
+        self.assertEqual(self.lines, [
+            "[a.exe] hi", "[Coconut] a.exe is running", "[a.exe] the",
+            "[a.exe] Crashed: access violation at address 0x00000004, in the "
+            "instruction at 0x00011028 (a.exe+0x1028)", "[a.exe] Crashed"])
+        self.assertEqual(self.agent.programs, {})
+
+    def test_first_app_is_installed_again(self):
+        """The home screen does not show the first app since power on"""
+        item = mock.Mock(id="0x000000F4", version="7")
+        item.name = "An app"
+        guest, asked = self.agent, []
+
+        def done(result=None):
+            yield agent.WAIT, 0
+            return result
+
+        def ask(kind, name, archive):
+            asked.append(kind)
+            line = {agent.INSTALL: agent.ADDED if guest.page else agent.FIRST,
+                    agent.REMOVE: agent.PAGE + "APP_PANE_ONE Del"}[kind]
+            guest.watch(f"PID:1 #[HMI:1] {line} m_FirstUpdate[0]")
+            return done()
+        with mock.patch.multiple(
+                guest, processes=lambda: done({"qtarbiter.exe"}),
+                copy=lambda files: done(), ask_arbiter=ask,
+                install_archive=lambda *_: ask(agent.INSTALL, *_[:2]),
+                exists=lambda path: done(
+                    path == agent.QT or asked[-1:] == [agent.INSTALL])):
+            for _ in guest.install_package(item):
+                pass
+            self.assertEqual(asked, [agent.INSTALL, agent.REMOVE,
+                                     agent.INSTALL])
+            for _ in guest.install_package(item):
+                pass
+        self.assertEqual(len(asked), 4)
+        self.assertEqual(self.lines,
+                         ["[An app] Installed as 0x000000F4, version 7"] * 2)
+
+    def test_failure_ends_the_work(self):
+        path = self.write("ManifestFile.ini", b"")
+        self.assertIsNotNone(agent.program_problem(path))
+        with self.assertRaises(agent.AgentError):
+            agent.selection([path])
+        self.agent.work("Copying", self.agent.copy([(path, "\\a\\b")]))
+        self.answer()
+        self.answer(112)
+        self.assertEqual(self.notes, ["Copying failed: b: there is no space "
+                                      "left (error 112)"])
+        self.assertFalse(self.agent.busy)
+
+
+class UsbTests(Folder):
+    """One port, and writing only to what is not a dump"""
+
+    def setUp(self):
+        super().setUp()
+        library = machines.Library()
+        self.dump = str(self.write("used.bin", bytes(4096)))
+        library.machines = [machines.Machine(
+            "x", "X", "volvo-spa-ihu", {"hdd": {"path": self.dump}})]
+        self.session = session.Session(library, library.machines[0])
+        self.sent, self.notes = [], []
+        self.session.note.connect(self.notes.append)
+        self.session.execute = lambda command, reply=None, **a: \
+            self.sent.append((command, reply, a))
+        self.session.control = lambda id, path: \
+            self.session.replies.pop(id)({"path": "/a,b.img"})
+
+    def plug(self, path, read_only=False):
+        """Returns the option of the drive"""
+        self.sent.clear()
+        self.session.insert_usb(path, read_only)
+        if not self.sent:
+            return None
+        _, reply, arguments = self.sent[-1]
+        reply("OK\r\n", None)
+        return arguments["command-line"]
+
+    def test_one_writable_stick(self):
+        stick = str(self.write("stick.img", bytes(4096)))
+        option = self.plug(stick)
+        self.assertIn("readonly=off", option)
+        self.assertIn("file=/a,,b.img", option)
+        self.assertNotIn("snapshot", option)
+        self.assertIsNone(self.plug(stick))         # still busy
+
+    def test_second_after_unplugging(self):
+        stick = str(self.write("stick.img", bytes(4096)))
+        self.plug(stick, True)
+        command, reply, arguments = self.sent[-1]
+        self.assertEqual((command, arguments["port"]), ("device_add", "1"))
+        reply({}, None)
+        self.assertEqual(list(self.session.usb.values()),
+                         ["stick.img (read-only)"])
+        self.assertIsNone(self.plug(stick))
+        self.assertIn("only one USB port", self.notes[-1])
+        self.session.receive_qmp({"event": "DEVICE_DELETED",
+                                  "data": {"device": arguments["id"]}})
+        self.assertIn("readonly=on", self.plug(stick, True))
+
+    def test_dumps_stay_as_they_are(self):
+        self.assertIn("readonly=on", self.plug(self.dump))
+        self.sent[-1][1]({}, None)
+        self.assertIn("dump of an IHU", self.notes[-1])
+
+    def test_failure_frees_port_and_file(self):
+        stick = str(self.write("stick.img", bytes(4096)))
+        self.plug(stick)
+        self.sent[-1][1](None, "no")
+        self.assertIn("drive_del", self.sent[-1][2]["command-line"])
+        self.assertIsNotNone(self.plug(stick))
+
+
+class ShutdownTests(Folder):
+    """Switching off lets the IHU save its data first, if it can"""
+
+    def setUp(self):
+        super().setUp()
+        self.session = session.Session(machines.Library(), machines.Machine(
+            "x", "X", "volvo-spa-ihu", {}))
+        self.sent = []
+        self.session.execute = lambda command, *_, **__: \
+            self.sent.append(command)
+        self.session.qmp_ready = True
+        self.session.set_state(session.RUNNING)
+
+    def ready(self):
+        self.session.append_log("HMI_SEQ Shutdown Seq Guard End[flg:00]\n")
+
+    def test_asks_first_and_cuts_the_power_second(self):
+        self.ready()
+        self.session.stop()
+        self.assertEqual(self.sent, ["system_powerdown"])
+        self.assertTrue(self.session.shutting_down)
+        self.session.stop()
+        self.assertEqual(self.sent, ["system_powerdown", "quit"])
+        self.session.stop()
+        self.assertEqual(len(self.sent), 2)
+
+    def test_cuts_the_power_if_it_takes_too_long(self):
+        self.ready()
+        notes = []
+        self.session.note.connect(notes.append)
+        self.session.stop()
+        self.session.kill()
+        self.assertEqual(self.sent, ["system_powerdown", "quit"])
+        self.assertEqual(len(notes), 1)
+
+    def test_does_not_wait_without_a_reason(self):
+        self.session.stop()             # Still starting
+        self.assertEqual(self.sent, ["quit"])
+        self.session.set_state(session.RUNNING)
+        self.ready()
+        self.session.machine.read_only = True
+        self.session.stop()
+        self.assertEqual(self.sent, ["quit", "quit"])
+
+    def test_a_paused_one_continues_to_shut_down(self):
+        self.ready()
+        self.session.set_state(session.PAUSED)
+        self.session.stop()
+        self.assertEqual(self.sent, ["cont", "system_powerdown"])
+
+
+class PanelTests(Folder):
+    def test_tabs(self):
+        app = QApplication.instance() or QApplication([])
+        other = QWidget()
+        other.name, other.title = "other", "Other"
+        other.restyle = lambda: None
+        other.show_session = mock.Mock()
+        side = panel.SidePanel(log.LogPage(), other)
+        self.assertEqual(side.current, "log")
+        side.open("other")
+        self.assertIs(side.stack.currentWidget(), other)
+        side.open("from a newer version")
+        self.assertEqual(side.current, "other")
+        side.show_session(None)
+        other.show_session.assert_called_once_with(None)
+        self.assertTrue(app)
+
+    def test_shortcut(self):
+        """It opens a page, and hides the panel when that is open already"""
+        app = QApplication.instance() or QApplication([])
+        library = machines.Library()
+        library.save(machines.Machine("x", "X", "volvo-spa-ihu"))
+        main = window.Window(library)
+        main.session.log.append("line")
+        main.refresh()
+        for wanted in (False, True):
+            main.toggle_page("log")
+            self.assertEqual(main.panel_button.isChecked(), wanted)
+            self.assertEqual(main.panel_holder.isHidden(), not wanted)
+        main.close()
+        self.assertTrue(library.settings["panel"])
+        self.assertTrue(app)
+
+
+class SnapshotSessionTests(Folder):
+    """With a QEMU that is played by the test"""
+
+    def setUp(self):
+        super().setUp()
+        self.session = session.Session(machines.Library(), machines.Machine(
+            "x", "X", "volvo-spa-ihu", {}))
+        self.sent, self.notes, self.kept = [], [], None
+        self.failure = None
+        self.session.execute = self.execute
+        self.session.control = self.control
+        self.session.note.connect(self.notes.append)
+        self.session.qmp_ready = True
+        self.session.set_state(session.RUNNING)
+
+    def execute(self, command, reply=None, **arguments):
+        self.sent.append(command)
+        result = {"query-block": [
+            {"inserted": {"node-name": "a", "drv": "qcow2", "ro": False}},
+            {"inserted": {"node-name": "b", "drv": "raw", "ro": False}}, {}],
+            "query-jobs": [{"id": i, "status": "concluded",
+                            **({"error": self.failure} if self.failure
+                               else {})} for i in self.session.jobs]}
+        if command in ("stop", "cont"):
+            self.session.receive_qmp({"event": {"stop": "STOP",
+                                                "cont": "RESUME"}[command]})
+        if reply:
+            reply(result.get(command, {}), None)
+        if command.startswith("snapshot-"):
+            self.assertEqual(arguments["devices"], ["a"])
+            self.assertTrue(self.session.task)
+            self.session.receive_qmp({
+                "event": "JOB_STATUS_CHANGE", "data": {
+                    "id": arguments["job-id"], "status": "concluded"}})
+
+    def control(self, **message):
+        self.kept = json.loads(json.dumps(message["details"]))
+        self.session.replies.pop(message["id"])({})
+
+    def test_save_and_load(self):
+        guest = self.session.agent
+        guest.ready = True
+        guest.buffer += b"abc"
+        guest.programs[7] = agent.Program(7, "\\a.exe")
+        self.session.can_shut_down = True
+        self.session.save_snapshot("one")
+        self.assertEqual(self.sent[-1], "cont")
+        self.assertEqual(self.session.state, session.RUNNING)
+        self.assertEqual(self.session.task, "")
+        guest.reset()
+        self.session.can_shut_down = False
+        entry = {"name": "one", "details": self.kept}
+        self.assertEqual(self.session.snapshot_mismatch(entry), "")
+        self.session.load_snapshot(entry)
+        self.assertTrue(guest.ready and self.session.can_shut_down)
+        self.assertEqual(guest.buffer, b"abc")
+        self.assertEqual(guest.programs[7].name, "a.exe")
+        self.session.machine.agent = not self.session.machine.agent
+        self.assertIn("setup", self.session.snapshot_mismatch(entry))
+
+    def test_a_paused_one_stays_paused(self):
+        self.session.set_state(session.PAUSED)
+        self.session.save_snapshot("one")
+        self.assertNotIn("cont", self.sent)
+
+    def test_failures(self):
+        self.failure = "no space"
+        self.session.save_snapshot("one")
+        self.assertIn("no space", self.notes[0])
+        self.assertEqual(self.sent[-1], "cont")
+        self.session.load_snapshot({"name": "one", "details": {}})
+        self.assertEqual(self.sent[-1], "quit")
+        self.session.finish("")
+        self.assertEqual(self.session.state, session.FAILED)
+        self.assertIn("no space", self.session.error)
+
+    def test_switching_off_waits_for_it(self):
+        self.session.task = "Saving"
+        self.session.stop()
+        self.assertEqual(self.sent, [])
+        self.session.end_task(True)
+        self.assertEqual(self.sent, ["cont", "quit"])
+
+    def test_obstacles(self):
+        self.assertEqual(self.session.snapshot_obstacle(), "")
+        self.session.usb["usb1"] = "stick"
+        self.assertIn("USB", self.session.snapshot_obstacle())
+        self.session.machine.read_only = True
+        self.assertIn("read-only", self.session.snapshot_obstacle())
+
+
+class ButtonTests(Folder):
+    """The IHU's buttons below its screen"""
+
+    def setUp(self):
+        super().setUp()
+        self.app = QApplication.instance() or QApplication([])
+        self.session = session.Session(machines.Library(), machines.Machine(
+            "x", "X", "volvo-spa-ihu", {}))
+        self.sent = []
+        self.session.execute = lambda command, *_, **arguments: \
+            self.sent.append((command, arguments))
+        self.view = ScreenView(self.session, 0)
+        self.addCleanup(self.view.deleteLater)
+
+    def test_is_held_as_long_as_the_mouse(self):
+        button = self.view.button
+        button.setEnabled(True)
+        QTest.mousePress(button, Qt.MouseButton.LeftButton)
+        QTest.mouseRelease(button, Qt.MouseButton.LeftButton)
+        events = [arguments["events"][0]["data"] for _, arguments in self.sent]
+        self.assertEqual([e["down"] for e in events], [True, False])
+        self.assertEqual(events[0]["key"], {"type": "qcode", "data": "home"})
+
+    def test_is_off_until_the_screen_is_on(self):
+        self.session.set_state(session.RUNNING)
+        self.assertFalse(self.view.button.isEnabled())
+
+    def test_is_below_the_picture(self):
+        for size in ((900, 500), (400, 900)):
+            self.view.resize(*size)
+            self.view.resizeEvent(None)
+            place = self.view.button.geometry()
+            self.assertGreater(place.top(), self.view.area().bottom())
+            self.assertLessEqual(place.bottom(), self.view.height())
+
+
+class DebugBoardTests(Folder):
+    def setUp(self):
+        super().setUp()
+        self.app = QApplication.instance() or QApplication([])
+        self.session = session.Session(machines.Library(), machines.Machine(
+            "x", "X", "volvo-spa-ihu", {}))
+        self.sent, self.typed = [], []
+        self.session.execute = lambda command, reply=None, **arguments: \
+            self.sent.append((arguments["property"], arguments.get("value")))
+        self.session.type_serial = self.typed.append
+        self.page = debug.DebugPage()
+        self.addCleanup(self.page.deleteLater)
+        self.page.show_session(self.session)
+
+    def test_is_only_added_when_connected(self):
+        self.assertEqual(self.session.debug_arguments(), [])
+        self.page.connect_box.click()
+        self.page.switches[1].click()
+        self.assertEqual(self.session.debug_arguments()[1::2], [
+            "volvo-ihu-debug-board.connected=on",
+            "volvo-ihu-debug-board.switches=2",
+            "volvo-ihu-debug-board.force-button=off"])
+        self.assertEqual(self.sent, [])         # It is off
+
+    def test_changes_at_once_while_running(self):
+        self.session.qmp_ready = True
+        self.session.set_state(session.RUNNING)
+        self.page.connect_box.click()
+        self.page.force.click()
+        self.assertEqual(self.sent[2], ("connected", True))
+        self.assertEqual(self.sent[-1], ("force-button", True))
+        self.assertTrue(machines.Library().machines[0].debug_board)
+
+    def test_a_model_without_the_board(self):
+        del self.session.board["debug_board"]
+        self.page.show_session(None)
+        self.page.show_session(self.session)
+        self.assertEqual(self.page.stack.currentIndex(), 0)
+        self.session.machine.debug_board = True
+        self.assertEqual(self.session.debug_arguments(), [])
+
+    def test_shows_the_debugger_and_types(self):
+        self.session.set_state(session.RUNNING)
+        self.session.append_log("before\nStart JITDebuggerDLL\n")
+        self.assertFalse(self.page.command.isEnabled())
+        self.session.append_log("crash\n\r:DBG: ")
+        self.page.flush()
+        self.assertEqual(self.page.view.toPlainText(),
+                         "Start JITDebuggerDLL\ncrash")
+        self.assertTrue(self.page.command.isEnabled())
+        self.page.command.setText("HL")
+        self.page.send_command()
+        self.assertEqual(self.typed, ["HL\r"])
+        self.session.append_log(
+            "DM\r00 01\rPID:0ADB0054 TID:116800CE Other program\r\n\r:DBG: ")
+        self.page.flush()
+        self.assertEqual(self.page.view.toPlainText().split("\n")[2:],
+                         [":DBG: DM", "00 01"])
+        self.assertEqual(self.session.partial, ":DBG: ")
+        self.assertTrue(self.page.command.isEnabled())
+        self.session.started_at = 5             # The IHU was restarted
+        self.session.changed.emit()
+        self.assertFalse(self.page.command.isEnabled())
+
+
+if __name__ == "__main__":
+    unittest.main()

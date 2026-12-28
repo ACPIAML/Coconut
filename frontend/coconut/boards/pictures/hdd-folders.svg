@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 230" font-family="$font" font-size="13" fill="$text">
+<rect x="8" y="8" width="380" height="214" rx="8" fill="$panel" stroke="$line" stroke-width="1.5"/>
+<text x="24" y="32" fill="$soft">Folder on this PC</text>
+<path d="M24 50h9l3 4h14v14h-26z" fill="$chosen" stroke="$accent" stroke-width="1.2"/><text x="58" y="58" font-weight="600">HDD1</text><text x="58" y="72" font-size="11" fill="$soft">voice recognition</text>
+<path d="M24 84h9l3 4h14v14h-26z" fill="$chosen" stroke="$accent" stroke-width="1.2"/><text x="58" y="92" font-weight="600">HDD2</text><text x="58" y="106" font-size="11" fill="$soft">maps: MAP_DATA</text>
+<path d="M24 118h9l3 4h14v14h-26z" fill="$chosen" stroke="$accent" stroke-width="1.2"/><text x="58" y="126" font-weight="600">HDD3</text><text x="58" y="140" font-size="11" fill="$soft">interface files</text>
+<path d="M24 152h9l3 4h14v14h-26z" fill="$chosen" stroke="$accent" stroke-width="1.2"/><text x="58" y="160" font-weight="600">HDD4</text><text x="58" y="174" font-size="11" fill="$soft">messages</text>
+<path d="M24 186h9l3 4h14v14h-26z" fill="$chosen" stroke="$accent" stroke-width="1.2"/><text x="58" y="194" font-weight="600">HDD5</text><text x="58" y="208" font-size="11" fill="$soft">personal data</text>
+<path d="M210 50h9l3 4h14v14h-26z" fill="$chosen" stroke="$accent" stroke-width="1.2"/><text x="244" y="58" font-weight="600">HDD6</text><text x="244" y="72" font-size="11" fill="$soft">browser</text>
+<path d="M210 84h9l3 4h14v14h-26z" fill="$chosen" stroke="$accent" stroke-width="1.2"/><text x="244" y="92" font-weight="600">HDD7</text><text x="244" y="106" font-size="11" fill="$soft">satellite radio</text>
+<path d="M210 118h9l3 4h14v14h-26z" fill="$chosen" stroke="$accent" stroke-width="1.2"/><text x="244" y="126" font-weight="600">HDD8</text><text x="244" y="140" font-size="11" fill="$soft">unknown</text>
+<path d="M210 152h9l3 4h14v14h-26z" fill="$chosen" stroke="$accent" stroke-width="1.2"/><text x="244" y="160" font-weight="600">HDD9</text><text x="244" y="174" font-size="11" fill="$soft">owner's manual</text>
+<path d="M396 115H470" stroke="$accent" stroke-width="2"/><path d="M468 109l10 6-10 6z" fill="$accent"/><text x="434" y="102" text-anchor="middle" fill="$soft">Coconut</text>
+<path d="M490 80a66 16 0 0 1 132 0v70a66 16 0 0 1-132 0z" fill="$panel" stroke="$line" stroke-width="1.5"/><path d="M490 80a66 16 0 0 0 132 0" fill="none" stroke="$line" stroke-width="1.5"/>
+<text x="556" y="124" text-anchor="middle" font-weight="600">Disk image</text><text x="556" y="142" text-anchor="middle" font-size="11" fill="$soft">9 partitions</text></svg>

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 150" font-family="$font" font-size="12" fill="$text">
+<rect x="8.0" y="34" width="1.6" height="44" fill="$panel" stroke="$line" stroke-width="1.5"/>
+<rect x="9.6" y="34" width="83.6" height="44" fill="$panel" stroke="$line" stroke-width="1.5"/>
+<text x="51.4" y="61" text-anchor="middle" font-weight="600">SD</text>
+<text x="51.4" y="97" text-anchor="middle" font-size="11" fill="$soft">879 MB</text>
+<text x="51.4" y="113" text-anchor="middle" font-size="11" fill="$soft">settings</text>
+<rect x="93.2" y="34" width="60.9" height="44" fill="$panel" stroke="$line" stroke-width="1.5"/>
+<text x="123.7" y="61" text-anchor="middle" font-weight="600">SD2</text>
+<text x="123.7" y="97" text-anchor="middle" font-size="11" fill="$soft">640 MB</text>
+<text x="123.7" y="113" text-anchor="middle" font-size="11" fill="$soft">apps (1)</text>
+<rect x="154.1" y="34" width="60.9" height="44" fill="$panel" stroke="$line" stroke-width="1.5"/>
+<text x="184.5" y="61" text-anchor="middle" font-weight="600">Copy</text>
+<text x="184.5" y="97" text-anchor="middle" font-size="11" fill="$soft">640 MB</text>
+<text x="184.5" y="113" text-anchor="middle" font-size="11" fill="$soft">apps (2)</text>
+<rect x="215.0" y="34" width="292.2" height="44" fill="$panel" stroke="$line" stroke-width="1.5"/>
+<text x="361.1" y="61" text-anchor="middle" font-weight="600">SD3</text>
+<text x="361.1" y="97" text-anchor="middle" font-size="11" fill="$soft">3.0 GB, speech data</text>
+<rect x="507.2" y="34" width="124.8" height="44" fill="$chosen" stroke="$accent" stroke-width="2"/>
+<text x="569.6" y="61" text-anchor="middle" font-weight="600">Windows CE</text>
+<text x="569.6" y="97" text-anchor="middle" font-size="11" fill="$soft">no partition</text>
+<text x="8" y="22" fill="$soft">First sector</text><text x="632" y="22" text-anchor="end" fill="$soft">Last sector</text>
+<path d="M8 132H632" stroke="$accent" stroke-width="2"/><path d="M8 126v12M632 126v12" stroke="$accent" stroke-width="2"/>
+<rect x="250" y="122" width="140" height="20" fill="$window"/><text x="320" y="137" text-anchor="middle" font-weight="600">Read all of this</text></svg>

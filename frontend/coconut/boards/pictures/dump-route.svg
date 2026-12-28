@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 170" font-family="$font" font-size="13" fill="$text">
+<rect x="8" y="20" width="170" height="130" rx="10" fill="$panel" stroke="$line" stroke-width="1.5"/>
+<text x="93" y="44" text-anchor="middle" font-weight="600">Unit in the car</text>
+<rect x="24" y="58" width="138" height="32" rx="5" fill="$window" stroke="$line"/><text x="93" y="79" text-anchor="middle">Internal storage</text>
+<rect x="24" y="106" width="138" height="32" rx="5" fill="$chosen" stroke="$accent"/><text x="93" y="127" text-anchor="middle">Dump program</text>
+<path d="M93 90v11" stroke="$accent" stroke-width="2"/><path d="M88 99l5 7 5-7z" fill="$accent"/>
+<path d="M178 122H252" stroke="$accent" stroke-width="2"/><path d="M250 116l10 6-10 6z" fill="$accent"/>
+<text x="218" y="110" text-anchor="middle" fill="$soft">copies</text>
+<rect x="264" y="98" width="86" height="48" rx="6" fill="$panel" stroke="$line" stroke-width="1.5"/><rect x="350" y="110" width="20" height="24" fill="$line"/>
+<text x="307" y="127" text-anchor="middle">USB drive</text>
+<path d="M376 122H450" stroke="$accent" stroke-width="2"/><path d="M448 116l10 6-10 6z" fill="$accent"/>
+<rect x="462" y="20" width="170" height="130" rx="10" fill="$panel" stroke="$line" stroke-width="1.5"/>
+<text x="547" y="44" text-anchor="middle" font-weight="600">This PC</text>
+<text x="478" y="74" fill="$soft">qspi.bin</text><text x="478" y="94" fill="$soft">EMMC.img.000 …</text><text x="478" y="114" fill="$soft">HDD1, HDD2 …</text>
+<text x="478" y="138">Coconut only reads them</text>
+</svg>

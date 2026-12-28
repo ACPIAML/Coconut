@@ -1,0 +1,684 @@
+"""One running machine: the bridge process, QMP and the screens."""
+import codecs
+from collections import deque
+import itertools
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+import time
+
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
+
+from . import bridge, engine, images, machines
+from .agent import Agent
+from .rfb import Rfb
+
+OFF, STARTING, RUNNING, PAUSED, STOPPING, FAILED = range(6)
+SHUT_DOWN_SECONDS = 60      # it needs about 25
+STATE_NAMES = ["Off", "Starting", "Running", "Paused", "Stopping", "Failed"]
+LOG_LINES = 50000
+# The bootloader and the crash debugger also end lines with \r alone
+LINE_END = re.compile(r"\r*\n\r*|\r+(?=[^\r\n])")
+
+
+def bridge_command(settings):
+    if engine.native(settings):
+        return engine.helper("bridge", Path(bridge.__file__).resolve())
+    script = str(Path(bridge.__file__).resolve())
+    if sys.platform != "win32":
+        return ["python3", "-u", script]
+    where = ["-d", settings["wsl"]] if settings.get("wsl") else []
+    # The script's folder as current directory saves translating the path
+    return ["wsl.exe", *where, "--cd", str(Path(script).parent), "--exec",
+            "python3", "-u", "bridge.py"]
+
+
+def bridge_environment(settings):
+    return engine.environment() if engine.native(settings) else None
+
+
+def ask_bridge(library, **request):
+    """Something that needs no running machine. Raises OSError"""
+    if name := request.get("snapshots") or request.get("changes"):
+        engine.bring_changes(library.settings, name)
+    request = json.dumps(request).encode()
+    try:
+        done = subprocess.run(
+            bridge_command(library.settings), timeout=30, capture_output=True,
+            env=bridge_environment(library.settings),
+            input=bridge.HEADER.pack(bridge.CONTROL, len(request)) + request,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired as error:
+        raise OSError("WSL does not answer") from error
+    if done.returncode or not done.stdout.startswith(bridge.MAGIC):
+        raise OSError(Session.wsl_error(done.stdout + done.stderr))
+    answer = done.stdout[len(bridge.MAGIC) + bridge.HEADER.size:]
+    answer = json.loads(answer) if answer else {}
+    if "failed" in answer:
+        raise OSError(answer["failed"])
+    return answer
+
+
+def discard_changes(library, machine):
+    """Forget what a machine has written. Raises OSError"""
+    name = library.changes(machine)
+    ask_bridge(library, discard=name)
+    if engine.native(library.settings):
+        # Else those in WSL would come back, see engine.bring_changes()
+        Path(bridge.changes_folder(name)).mkdir(parents=True, exist_ok=True)
+
+
+class Session(QObject):
+    """Signals are emitted by the reading thread too: Qt delivers those later,
+    in the thread of the window."""
+    changed = Signal()
+    logged = Signal(str)
+    unfinished = Signal()       # the last line of the log has changed
+    note = Signal(str)
+    screen_resized = Signal(int)
+    screen_updated = Signal(int)
+    _received = Signal(int, bytes)
+    _finished = Signal(str)
+
+    def __init__(self, library, machine, parent=None):
+        super().__init__(parent)
+        self.library, self.machine = library, machine
+        self.state, self.error = OFF, ""
+        self.started_at = 0
+        self.process = None
+        self.screens = []
+        self.log = deque(maxlen=LOG_LINES)
+        self.partial = ""
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.hardware_log = None
+        self.command = []
+        self.messages = b""
+        self.qmp_buffer = b""
+        self.qmp_ready = False
+        self.replies = {}
+        self.ids = itertools.count(1)
+        self.usb = {}               # at most one: there is only one port
+        self.usb_busy = False
+        self.jobs = {}
+        self.task = ""          # saving or loading a snapshot
+        self.stop_after = False
+        self.snapshot = None    # to start from
+        self.lock = threading.Lock()
+        self.agent = Agent(lambda data: self.send(bridge.AGENT, data), self)
+        self.agent.note.connect(self.note)
+        self.agent.printed.connect(self.add_line)
+        self.agent.changed.connect(self.changed)
+        self._received.connect(self.receive)
+        self._finished.connect(self.finish)
+        self.awake = QTimer(self, interval=16,
+                            timerType=Qt.TimerType.PreciseTimer)
+        self.awake.timeout.connect(self.keep_awake)
+        self.killer = QTimer(self, interval=4000, singleShot=True)
+        self.killer.timeout.connect(self.kill)
+        self.can_shut_down = self.shutting_down = False
+        self.debug_switches, self.debug_button = 0, False
+        self.debug_found = False
+
+    @property
+    def board(self):
+        return self.library.boards[self.machine.board]
+
+    @property
+    def changes(self):
+        return self.library.changes(self.machine)
+
+    @property
+    def shut_down_mark(self):
+        return self.board.get("shutdown")
+
+    @property
+    def active(self):
+        return self.state in (STARTING, RUNNING, PAUSED, STOPPING)
+
+    def set_state(self, state):
+        if state != self.state:
+            self.state = state
+            self.changed.emit()
+
+    # Starting and ending
+
+    def start(self, snapshot=None):
+        if self.active:
+            return
+        self.snapshot = snapshot
+        self.jobs.clear()
+        self.task, self.stop_after = "", False
+        self.error, self.messages, self.qmp_buffer = "", b"", b""
+        self.qmp_ready, self.screens = False, []
+        self.replies.clear()
+        self.usb.clear()
+        self.usb_busy = False
+        self.agent.reset()
+        self.log.clear()
+        self.partial = ""
+        self.debug_found = False
+        self.can_shut_down = self.shutting_down = False
+        self.decoder.reset()
+        self.started_at = time.monotonic()
+        self.set_state(STARTING)
+        threading.Thread(target=self.work, daemon=True).start()
+
+    def work(self):
+        """The reading thread, from preparing to the end of QEMU"""
+        error = ""
+        process = None
+        try:
+            request = machines.prepare(self.library, self.machine)
+            if engine.bring_changes(self.library.settings, request["changes"]):
+                self.note.emit("Copied the saved changes from WSL")
+            request["paused"] = bool(self.snapshot)
+            request["args"] += self.debug_arguments()
+            self.screens = [self.make_screen(i)
+                            for i in range(len(request["screens"]))]
+            process = subprocess.Popen(
+                bridge_command(self.library.settings), stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                env=bridge_environment(self.library.settings),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            start = process.stdout.read(len(bridge.MAGIC))
+            if start != bridge.MAGIC:
+                raise machines.SetupError(self.wsl_error(
+                    start + process.stdout.read(4000)))
+            self.process = process
+            self.send(bridge.CONTROL, json.dumps(request).encode())
+            if self.state == STOPPING:
+                self.control(kill=True)
+            while header := process.stdout.read(bridge.HEADER.size):
+                channel, size = bridge.HEADER.unpack(header)
+                data = process.stdout.read(size)
+                if channel >= bridge.SCREEN:
+                    self.screens[channel - bridge.SCREEN].feed(data)
+                else:
+                    self._received.emit(channel, data)
+        except machines.SetupError as problem:
+            error = str(problem)
+        except Exception as problem:    # Shown to the user as the reason
+            error = f"{type(problem).__name__}: {problem}"
+        finally:
+            self.process = None
+            if process:
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
+                process.stdout.close()
+                process.wait()
+        self._finished.emit(error)
+
+    @staticmethod
+    def wsl_error(output):
+        encoding = "utf-16-le" if b"\0" in output else "utf-8"
+        text = output.decode(encoding, "replace").strip()
+        return "The emulator's helper did not start.\n" + (
+            text or ("" if engine.INSTALLED else "Is WSL installed?"))
+
+    def finish(self, error):
+        self.awake.stop()
+        self.killer.stop()
+        if self.partial:
+            self.append_log("\n")
+        if not error and self.state != STOPPING and not self.error:
+            text = self.messages.decode("utf-8", "replace").strip()
+            # Graphics drivers write there too
+            own = [line.split(": ", 1)[1] for line in text.splitlines()
+                   if re.match(r"qemu-system-arm(\.exe)?: ", line)]
+            text = "\n".join(own) or text
+            if text or self.state == STARTING:
+                error = text or "QEMU ended without a message"
+        self.error = self.error or error
+        self.task = ""
+        self.jobs.clear()
+        self.agent.reset()
+        failed = self.error and self.state != STOPPING
+        self.state = FAILED if failed else OFF
+        self.changed.emit()
+
+    def stop(self):
+        """Lets the IHU save its data first if it can. The next call, or
+        SHUT_DOWN_SECONDS, cut its power"""
+        if not self.active or self.state == STOPPING and not self.shutting_down:
+            return
+        if self.task and not self.stop_after:
+            self.stop_after = True      # Do not leave half a snapshot
+            return
+        if self.can_shut_down and not self.shutting_down and \
+                not self.task and \
+                not self.machine.read_only:
+            if self.state == PAUSED:
+                self.execute("cont")
+            self.shutting_down = True
+            self.execute("system_powerdown")
+            self.killer.start(SHUT_DOWN_SECONDS * 1000)
+            self.set_state(STOPPING)
+            return
+        self.shutting_down = False
+        if self.qmp_ready:
+            self.execute("quit")
+        elif self.process:
+            self.control(kill=True)
+        self.killer.start(4000)
+        self.state = STOPPING
+        self.changed.emit()
+
+    def kill(self):
+        if self.shutting_down:
+            self.note.emit(f"{self.machine.name} took too long to shut down "
+                           "and was switched off")
+            self.stop()
+        else:
+            self.control(kill=True)
+
+    # Messages
+
+    def send(self, channel, data):
+        process = self.process
+        if not process:
+            return
+        try:
+            with self.lock:
+                process.stdin.write(bridge.HEADER.pack(channel, len(data)) +
+                                    data)
+                process.stdin.flush()
+        except (OSError, ValueError):
+            pass                # It is ending: the reading thread sees it too
+
+    def control(self, **message):
+        self.send(bridge.CONTROL, json.dumps(message).encode())
+
+    def receive(self, channel, data):
+        if channel == bridge.SERIAL:
+            self.append_log(self.decoder.decode(data))
+        elif channel == bridge.AGENT:
+            self.agent.feed(data)
+        elif channel == bridge.MESSAGES:
+            self.messages = (self.messages + data)[-8000:]
+            self.append_log(data.decode("utf-8", "replace"))
+        elif channel == bridge.QMP:
+            *lines, self.qmp_buffer = (self.qmp_buffer + data).split(b"\n")
+            for line in lines:
+                if line.strip():
+                    self.receive_qmp(json.loads(line))
+        elif channel == bridge.CONTROL:
+            message = json.loads(data)
+            if "id" in message:
+                self.replies.pop(message["id"], lambda _: None)(message)
+            elif "failed" in message:
+                self.error = message["failed"]
+            elif "note" in message:
+                self.note.emit(message["note"])
+            elif "command" in message:
+                self.command = message["command"]
+            elif "hardware_log" in message:
+                path = message["hardware_log"]
+                if message.get("distribution"):
+                    path = (rf"\\wsl$\{message['distribution']}" +
+                            path.replace("/", "\\"))
+                self.hardware_log = path
+
+    def append_log(self, text):
+        before = self.partial
+        *lines, last = LINE_END.split(before + text.replace("\0", ""))
+        self.partial = last.lstrip("\r")
+        self.log.extend(lines)
+        for line in lines:
+            self.agent.watch(line)
+            if self.shut_down_mark and self.shut_down_mark in line:
+                self.can_shut_down = True
+        if lines:
+            self.logged.emit("\n".join(lines))
+        if self.partial != before:
+            self.unfinished.emit()
+
+    def type_serial(self, text):
+        self.send(bridge.SERIAL, text.encode("ascii", "replace"))
+
+    def add_line(self, line):
+        """A line of our own, which must not end up in the middle of another"""
+        self.log.append(line)
+        self.logged.emit(line)
+
+    # QMP
+
+    def execute(self, command, reply=None, **arguments):
+        """reply(result, error) is called with the answer"""
+        name = next(self.ids)
+        if reply:
+            self.replies[name] = lambda m: reply(
+                m.get("return"), m.get("error", {}).get("desc"))
+        self.send(bridge.QMP, json.dumps({
+            "execute": command, "id": name,
+            "arguments": arguments}).encode() + b"\n")
+
+    def receive_qmp(self, message):
+        event = message.get("event")
+        if "QMP" in message:
+            self.execute("qmp_capabilities")
+            self.execute("query-status", self.connected)
+        elif event in ("STOP", "RESUME"):
+            if self.state != STOPPING and not self.task:
+                self.set_state(PAUSED if event == "STOP" else RUNNING)
+        elif event == "JOB_STATUS_CHANGE":
+            if message["data"]["status"] == "concluded" and \
+                    message["data"]["id"] in self.jobs:
+                self.execute("query-jobs", self.job_ended)
+        elif event == "RESET":
+            self.agent.reset()
+            self.started_at = time.monotonic()
+            self.changed.emit()
+        elif event == "DEVICE_DELETED":
+            if self.usb.pop(message["data"].get("device"), None):
+                self.changed.emit()
+        elif "id" in message:
+            self.replies.pop(message["id"], lambda _: None)(message)
+
+    def connected(self, status, error):
+        self.qmp_ready = True
+        self.awake.start()
+        if self.snapshot and self.state != STOPPING:
+            self.load_snapshot(self.snapshot)
+        elif self.state != STOPPING:
+            self.set_state(RUNNING if status and status["running"] else PAUSED)
+
+    def toggle_pause(self):
+        if self.task:
+            return
+        self.execute("cont" if self.state == PAUSED else "stop")
+
+    def reset(self):
+        self.execute("system_reset")
+        self.can_shut_down = False
+        if self.state == PAUSED:
+            self.execute("cont")
+
+    def press(self, key, down):
+        """A button of the IHU, which is a key for QEMU"""
+        self.execute("input-send-event", events=[{"type": "key", "data": {
+            "down": down, "key": {"type": "qcode", "data": key}}}])
+
+    # The debug board. QEMU has it as an object that can always be changed
+
+    @property
+    def debug_board(self):
+        """Its description, or None if this model has none"""
+        return self.library.boards.get(self.machine.board, {}).get(
+            "debug_board")
+
+    def debug_arguments(self):
+        board = self.debug_board
+        if not board or not self.machine.debug_board:
+            return []
+        values = {"connected": "on", "switches": self.debug_switches,
+                  "force-button": "on" if self.debug_button else "off"}
+        return [part for name, value in values.items()
+                for part in ("-global", f"{board['device']}.{name}={value}")]
+
+    def set_debug(self, name, value):
+        if self.qmp_ready and self.state in (RUNNING, PAUSED):
+            self.execute("qom-set", self.debug_changed,
+                         path=self.debug_board["path"], property=name,
+                         value=value)
+
+    def debug_changed(self, _, error):
+        if error:
+            self.note.emit("This QEMU build has no debug board yet. Run "
+                           "scripts/build.sh and start the IHU again")
+
+    def connect_debug_board(self, on):
+        self.machine.debug_board = on
+        self.debug_found = False
+        try:
+            self.library.save(self.machine)
+        except OSError as error:
+            self.note.emit(f"Not saved: {error.strerror}")
+        if on:
+            self.set_debug_inputs(self.debug_switches, self.debug_button)
+        self.set_debug("connected", on)
+
+    def set_debug_inputs(self, switches, button):
+        self.debug_switches, self.debug_button = switches, button
+        self.set_debug("switches", switches)
+        self.set_debug("force-button", button)
+
+    def ask_debug_board(self, reply):
+        """reply(segments) is called with what the display shows"""
+        def found(value, error):
+            self.debug_found = bool(value)
+
+        path = self.debug_board["path"]
+        self.execute("qom-get", found, path=path, property="found")
+        self.execute("qom-get", lambda value, error: reply(value or 0),
+                     path=path, property="segments")
+
+    # Snapshots. They are in the files with the changes of all disks
+
+    def snapshot_obstacle(self):
+        """Why there can be none now, or an empty text"""
+        if self.machine.read_only:
+            return "Snapshots need disks that are not read-only"
+        if self.task:
+            return self.task
+        if self.state in (OFF, FAILED):
+            return ""
+        if self.state not in (RUNNING, PAUSED):
+            return "Wait until it has started or stopped"
+        if self.usb or self.usb_busy:
+            return "Unplug the USB stick first"
+        if self.agent.busy:
+            return f"Still busy: {self.agent.busy}"
+        return ""
+
+    def setup(self):
+        """What has to be the same when a snapshot is loaded"""
+        return [self.machine.board, bool(self.machine.agent),
+                {o["id"]: self.machine.options.get(o["id"], o.get("default"))
+                 for o in self.board["options"]}]
+
+    def snapshot_mismatch(self, entry):
+        made = entry["details"].get("setup")
+        if made and made != self.setup():
+            return ("The IHU's setup has changed since this snapshot. "
+                    "Restore the model, processor cores and helper setting "
+                    "first.")
+        return ""
+
+    def begin(self, task, command, name, done):
+        """Stop the IHU and work on a snapshot. done(error) comes next"""
+        def stopped(_, error):
+            if error:
+                done(error)
+            else:
+                self.execute("query-block", found)
+
+        def found(blocks, error):
+            nodes = [b["inserted"]["node-name"] for b in blocks or ()
+                     if b.get("inserted", {}).get("drv") == "qcow2"
+                     and not b["inserted"]["ro"]]
+            if error or not nodes:
+                done(error or "there is no disk to keep it on")
+                return
+            job = f"snapshot{next(self.ids)}"
+            self.jobs[job] = done
+            arguments = {"job-id": job, "tag": name, "devices": nodes}
+            if command != "snapshot-delete":
+                arguments["vmstate"] = nodes[0]
+            self.execute(command, lambda _, error: error and
+                         self.jobs.pop(job)(error), **arguments)
+
+        self.task = task
+        self.changed.emit()
+        self.execute("stop", stopped)
+
+    def job_ended(self, jobs, _):
+        for job in jobs or ():
+            if job["status"] == "concluded" and job["id"] in self.jobs:
+                self.execute("job-dismiss", id=job["id"])
+                self.jobs.pop(job["id"])(job.get("error"))
+
+    def end_task(self, go_on):
+        self.task = ""
+        if go_on:
+            self.execute("cont")
+        self.changed.emit()
+        if self.stop_after:
+            self.stop_after = False
+            self.stop()
+
+    def save_snapshot(self, name, done=lambda: None):
+        go_on = self.state == RUNNING
+
+        def saved(error):
+            if error:
+                end(f"The snapshot was not saved: {error}")
+                return
+            # While it stands still, so that it fits
+            request = next(self.ids)
+            self.replies[request] = lambda message: end(
+                message.get("error") or f"Snapshot “{name}” is saved")
+            self.control(id=request, keep=name, details={
+                "setup": self.setup(), "agent": self.agent.state(),
+                "can_shut_down": self.can_shut_down,
+                "seconds": time.monotonic() - self.started_at})
+
+        def end(message):
+            self.add_line(f"[Coconut] {message}")
+            self.note.emit(message)
+            self.end_task(go_on)
+            done()
+
+        self.begin("Saving a snapshot", "snapshot-save", name, saved)
+
+    def delete_snapshot(self, name, done=lambda: None):
+        go_on = self.state == RUNNING
+
+        def deleted(error):
+            if error:
+                self.note.emit(f"The snapshot was not deleted: {error}")
+            self.end_task(go_on)
+            done()
+
+        self.begin("Deleting a snapshot", "snapshot-delete", name, deleted)
+
+    def load_snapshot(self, entry):
+        """entry is from the list of the bridge. Starts the machine if needed"""
+        if not self.active:
+            self.start(entry)
+            return
+        self.snapshot = None
+
+        def loaded(error):
+            if error:
+                # It can be half loaded, so it cannot go on
+                self.error = f"The snapshot could not be loaded: {error}"
+                self.task = ""
+                self.execute("quit")
+                self.killer.start(4000)
+                return
+            details = entry["details"]
+            self.agent.restore(details.get("agent", {}))
+            self.can_shut_down = details.get("can_shut_down", False)
+            self.started_at = time.monotonic() - details.get("seconds", 0)
+            self.add_line(f"[Coconut] Snapshot “{entry['name']}” is loaded")
+            self.end_task(True)
+
+        self.begin("Loading a snapshot", "snapshot-load", entry["name"],
+                   loaded)
+
+    # USB sticks
+
+    def is_dump(self, path, info):
+        """Dumps must stay as they are, also when chosen by mistake"""
+        used = (part for m in self.library.machines
+                for slot in m.storage.values()
+                for part in (slot.get("path"),
+                             *slot.get("partitions", {}).values()) if part)
+        for other in used:
+            try:
+                if os.path.samefile(path, other):
+                    return True
+            except OSError:
+                pass        # that one is missing
+        return images.is_dump(info)
+
+    def insert_usb(self, path, read_only=False):
+        """Plug in a disk image, which the IHU can write to"""
+        if self.usb or self.usb_busy:
+            self.note.emit("There is only one USB port. Unplug the other "
+                           "stick first")
+            return
+        try:
+            info = images.identify(path)
+        except images.ImageError as error:
+            self.note.emit(f"Not plugged in: {error}")
+            return
+        title = os.path.basename(path)
+        locked = not read_only and self.is_dump(path, info)
+        read_only = read_only or locked
+        stick = f"usb{next(self.ids)}"
+
+        def add(message):
+            if "error" in message:
+                failed(message["error"])
+                return
+            file = message["path"].replace(",", ",,").replace("\\", "\\\\")
+            file = file.replace('"', '\\"')
+            self.execute("human-monitor-command", added, **{
+                "command-line": f'drive_add 0 "if=none,id={stick}-disk,'
+                f'format={info.format if info else "raw"},file={file},'
+                f'readonly={"on" if read_only else "off"}"'})
+
+        def added(result, error):
+            problem = error or (result or "").strip()
+            if problem != "OK":
+                failed(problem)
+                return
+            self.execute(
+                "device_add", plugged, driver="usb-storage", id=stick,
+                drive=f"{stick}-disk", removable=True, **self.board["usb"])
+
+        def plugged(_, error):
+            if error:
+                # Or the file would stay open
+                self.execute("human-monitor-command", **{
+                    "command-line": f"drive_del {stick}-disk"})
+                failed(error)
+                return
+            self.usb_busy = False
+            self.usb[stick] = title + (" (read-only)" if read_only else "")
+            self.note.emit(
+                f"{title} is plugged in" +
+                (", read-only because it is a dump of an IHU" if locked else
+                 ", read-only" if read_only else ""))
+            self.changed.emit()
+
+        def failed(problem):
+            self.usb_busy = False
+            self.note.emit(f"The USB stick was not accepted: {problem}")
+
+        self.usb_busy = True
+        name = next(self.ids)
+        self.replies[name] = add
+        self.control(id=name, path=path)
+
+    def eject_usb(self, stick):
+        self.execute("device_del", id=stick)
+
+    # Screens
+
+    def make_screen(self, index):
+        return Rfb(lambda data: self.send(bridge.SCREEN + index, data),
+                   lambda *_: self.screen_resized.emit(index),
+                   lambda: self.screen_updated.emit(index))
+
+    def keep_awake(self):
+        now = time.monotonic()
+        for screen in self.screens:
+            screen.stay_awake(now)

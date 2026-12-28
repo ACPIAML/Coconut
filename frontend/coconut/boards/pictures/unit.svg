@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 290" font-family="$font" font-size="13" fill="$text">
+<rect x="8" y="8" width="446" height="274" rx="12" fill="$window" stroke="$line" stroke-width="1.5"/>
+<text x="24" y="32" fill="$soft">Infotainment unit (IHU)</text>
+<g stroke="$soft" stroke-width="1.5" fill="none">
+<path d="M150 92H186M150 160H186M150 228H168V188H186M326 122H342M326 178H342M454 122H486M454 178H486"/></g>
+<rect x="186" y="68" width="140" height="144" rx="6" fill="$panel" stroke="$line" stroke-width="1.5"/>
+<g stroke="$line" stroke-width="1.500"><path d="M202 60v8M222 60v8M242 60v8M262 60v8M282 60v8M302 60v8M202 212v8M222 212v8M242 212v8M262 212v8M282 212v8M302 212v8"/></g>
+<text x="256" y="132" text-anchor="middle" font-weight="600">Processor</text>
+<text x="256" y="152" text-anchor="middle" fill="$soft">R-Car H2</text>
+<rect x="24" y="66" width="126" height="52" rx="6" fill="$fill_qspi" stroke="$stroke_qspi" stroke-width="2"/>
+<text x="36" y="88" font-weight="600">QSPI flash</text><text x="36" y="106" fill="$soft">4 MB, bootloader</text>
+<rect x="24" y="134" width="126" height="52" rx="6" fill="$fill_emmc" stroke="$stroke_emmc" stroke-width="2"/>
+<text x="36" y="156" font-weight="600">eMMC</text><text x="36" y="174" fill="$soft">6.4 GB, system</text>
+<rect x="24" y="202" width="126" height="52" rx="6" fill="$fill_hdd" stroke="$stroke_hdd" stroke-width="2"/>
+<text x="36" y="224" font-weight="600">Hard disk</text><text x="36" y="242" fill="$soft">maps and data</text>
+<rect x="342" y="100" width="112" height="44" rx="6" fill="$panel" stroke="$line" stroke-width="1.5"/>
+<text x="398" y="127" text-anchor="middle">Display output</text>
+<rect x="342" y="156" width="112" height="44" rx="6" fill="$panel" stroke="$line" stroke-width="1.5"/>
+<text x="398" y="183" text-anchor="middle">USB</text>
+<rect x="486" y="30" width="96" height="124" rx="8" fill="$panel" stroke="$line" stroke-width="1.5"/>
+<rect x="494" y="38" width="80" height="102" rx="3" fill="$window"/>
+<text x="534" y="93" text-anchor="middle">Screen</text>
+<path d="M486 168h52v20h-52z" fill="$panel" stroke="$line" stroke-width="1.5"/><path d="M538 172h14v12h-14z" fill="$line"/>
+<text x="486" y="208" fill="$soft">USB drive</text>
+</svg>
