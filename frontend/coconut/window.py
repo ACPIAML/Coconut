@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame,
 from . import INSTALLED, images, machines, style
 from .agent import AgentError, selection
 from .debug import DebugPage
+from .debugger import DebuggerPage
 from .editor import EmulatorSettings, safe_identify
 from .log import LogPage
 from .package import is_package
@@ -325,7 +326,7 @@ class Window(QMainWindow):
         self.stack.addWidget(self.overview)
         self.split.addWidget(self.stack)
         # Further pages go here, see SidePanel for what they need
-        self.panel = SidePanel(LogPage(), DebugPage())
+        self.panel = SidePanel(LogPage(), DebuggerPage(), DebugPage())
         self.panel.closed.connect(
             lambda: self.panel_button.setChecked(False))
         holder = QWidget()
@@ -351,6 +352,8 @@ class Window(QMainWindow):
                              ("Ctrl+S", self.screenshot),
                              ("Ctrl+R", self.run_again),
                              ("Ctrl+L", lambda: self.toggle_page("log")),
+                             ("Ctrl+M",
+                              lambda: self.toggle_page("debugger")),
                              ("Ctrl+D", lambda: self.toggle_page("debug"))):
             QShortcut(QKeySequence(keys), self, activated=action)
 

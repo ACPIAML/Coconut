@@ -17,7 +17,7 @@ if [[ ! -f build.ninja ]]; then
     "$root/qemu/configure" \
         --target-list=arm-softmmu --without-default-features \
         --enable-tcg --enable-system --enable-tools --enable-fdt=system \
-        --enable-slirp --enable-vnc --enable-dsound --enable-vmdk \
+        --enable-slirp --enable-vnc --enable-dsound --enable-vmdk --enable-hmp \
         --enable-pixman --disable-docs --disable-guest-agent
 fi
 ninja -j "${JOBS:-$(nproc)}" qemu-system-arm.exe qemu-img.exe

@@ -27,6 +27,7 @@
 | `wizard.py`, `guide.py`, `editor.py` | The setup of an IHU |
 | `window.py`, `screen.py`, `style.py` | The window |
 | `panel.py`, `log.py` | The side panel, and its page with the boot log. `SidePanel` describes how to add a page |
+| `debugger.py`, `memory.py` | The page with memory and registers, and how they are read. This needs a QEMU with `--enable-hmp` |
 
 The tests need Qt, but no dumps. In PowerShell, after `Coconut.cmd` has installed
 Qt:

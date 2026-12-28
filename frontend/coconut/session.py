@@ -358,6 +358,12 @@ class Session(QObject):
             "execute": command, "id": name,
             "arguments": arguments}).encode() + b"\n")
 
+    def monitor(self, line, reply, core=None):
+        """One of QEMU's text commands. reply(text, error) is called"""
+        self.execute("human-monitor-command", reply, **{
+            "command-line": line,
+            **({} if core is None else {"cpu-index": core})})
+
     def receive_qmp(self, message):
         event = message.get("event")
         if "QMP" in message:

@@ -20,8 +20,9 @@ from PySide6.QtWidgets import QApplication
 
 from PySide6.QtWidgets import QApplication, QWidget
 
-from coconut import (agent, bridge, debug, engine, images, log, machines,
-                     package, panel, session, window, wizard)
+from coconut import (agent, bridge, debug, debugger, engine, images, log,
+                     machines, memory, package, panel, session, window,
+                     wizard)
 from coconut.rfb import Rfb
 from coconut.screen import ScreenView
 
@@ -832,6 +833,154 @@ class DebugBoardTests(Folder):
         self.session.started_at = 5             # The IHU was restarted
         self.session.changed.emit()
         self.assertFalse(self.page.command.isEnabled())
+
+
+class DebuggerTests(Folder):
+    def setUp(self):
+        super().setUp()
+        self.app = QApplication.instance() or QApplication([])
+        self.session = session.Session(machines.Library(), machines.Machine(
+            "x", "X", "volvo-spa-ihu", {}))
+        self.lines, self.held = [], None
+        self.contents = bytearray(range(256)) * 32      # from 0x40000000
+        self.session.execute = self.execute
+        self.page = debugger.DebuggerPage()
+        self.addCleanup(self.page.deleteLater)
+        self.page.resize(420, 700)
+        self.page.show()
+        self.page.show_session(self.session)
+
+    def execute(self, command, reply=None, **arguments):
+        if command == "query-cpus-fast":
+            reply([{}, {}], None)
+            return
+        line = arguments["command-line"]
+        self.lines.append(line)
+        if self.held is not None:
+            self.held.append((reply, line))
+        else:
+            reply(self.answer(line), None)
+
+    def answer(self, line):
+        """Virtual 80000000 to 80001FFF is memory, 90000000 a device"""
+        name, *rest = line.split()
+        address = int(rest[-1], 16) if name != "info" else 0
+        if name == "info":
+            return "CPU#0\nR00=80000010 R01=00000001\r\nR15=8000beef\n" \
+                   "PSR=6000001f -ZC- A S sys32\n"
+        if name == "gva2gpa":
+            if 0x80000000 <= address < 0x80002000:
+                return f"gpa: {address - 0x40000000:#x}\r\n"
+            return "gpa: 0xe6000000\n" if address == 0x90000000 \
+                else "Unmapped\r\n"
+        if name == "gpa2hva":
+            return "Host virtual address for 0x40000000 (ram) is 0x7f\n" \
+                if address >> 28 == 4 else "Memory at address is not RAM\n"
+        count = int(rest[0][1:-2])
+        data = self.contents[address - 0x40000000:][:count]
+        return "\r\n".join(
+            f"{address + i:016x}:" + "".join(f" {b:#04x}"
+                                            for b in data[i:i + 8])
+            for i in range(0, count, 8)) + "\r\n"
+
+    def run_it(self):
+        self.session.qmp_ready = True
+        self.session.set_state(session.RUNNING)
+        self.page.ask()
+
+    def test_addresses_and_values(self):
+        for text, value in (("80000000", 0x80000000), ("0xFf", 255),
+                            ("8000_0000", 0x80000000), ("", None),
+                            ("xyz", None), ("-1", None), ("0x", None)):
+            self.assertEqual(memory.parse_address(text), value)
+        for kind, data, text in (
+                ("8 bits", b"\xff", "255  (0xFF)"),
+                ("32 bits, signed", b"\xfe\xff\xff\xff",
+                 "-2  (0xFFFFFFFE)"),
+                ("Float", struct.pack("<f", 1.5), "1.5"),
+                ("Text", "Volvo\0x".encode("utf-16-le"), "“Volvo”")):
+            self.assertEqual(memory.show_value(data, kind), text)
+
+    def test_shows_and_marks_changes(self):
+        self.run_it()
+        self.assertEqual(self.page.core.count(), 2)
+        self.assertEqual(self.page.registers["PC"], 0x8000BEEF)
+        self.assertEqual(self.page.view.data[0x80000005], 5)
+        self.assertEqual(self.page.view.changed_at, {})
+        self.contents[5] = 99
+        self.page.ask()
+        self.assertEqual(list(self.page.view.changed_at), [0x80000005])
+        self.assertIn(" 63 ", self.page.view.text())
+        self.assertFalse(self.page.grab().isNull())
+
+    def test_devices_are_never_read(self):
+        self.page.go(0x90000000, False)
+        self.run_it()
+        self.assertFalse([line for line in self.lines if "xp" in line])
+        self.assertEqual(self.page.view.data, {})
+        self.assertIn("device", self.page.status.text())
+
+    def test_two_pages(self):
+        result = []
+        memory.read(self.session, 0x80001FF8, 16, False, 0,
+                    lambda *a: result.append(a))
+        (first, second), error = result[0]
+        self.assertEqual((first[0], len(first[1])), (0x80001FF8, 8))
+        self.assertEqual(second, (0x80002000, None, memory.NOT_MAPPED))
+        self.assertIsNone(error)
+        memory.read(self.session, 0xFFFFFFFC, 64, False, 0,
+                    lambda *a: result.append(a))
+        self.assertEqual(len(result[1][0]), 1)
+
+    def test_late_answers_are_dropped(self):
+        self.held = []
+        self.run_it()
+        asked = len(self.lines)
+        self.page.ask()                         # Still waiting
+        self.assertEqual(len(self.lines), asked)
+        held, self.held = self.held, None
+        self.page.go(0x80001000, False)
+        for reply, line in held:
+            reply(self.answer(line), None)
+        self.assertNotIn(0x80000000, self.page.view.data)
+        self.page.ask()
+        self.assertIn(0x80001000, self.page.view.data)
+
+    def test_watches_are_kept(self):
+        self.page.watches.append({"name": "Speed", "address": 0x80000004,
+                                  "physical": False, "type": "16 bits"})
+        self.page.save_watches()
+        self.run_it()
+        self.assertEqual(self.page.table.item(0, 1).text(), "1284  (0x0504)")
+        saved = machines.Library().machines[0].watches
+        self.assertEqual(saved[0]["name"], "Speed")
+        self.session.qmp_ready = False
+        self.session.set_state(session.OFF)
+        self.assertEqual(self.page.table.item(0, 1).text(), "")
+        self.assertEqual(self.page.view.data, {})
+        self.page.table.setCurrentCell(0, 0)
+        self.page.remove_watch()
+        self.assertEqual(machines.Library().machines[0].watches, [])
+
+    def test_a_build_without_the_commands(self):
+        self.session.execute = lambda command, reply=None, **_: reply(
+            None, "The command human-monitor-command has not been found")
+        self.run_it()
+        self.assertFalse(self.page.timer.isActive())
+        self.assertIn("cannot", self.page.status.text())
+
+    def test_moving_around(self):
+        view = self.page.view
+        columns = view.columns
+        QTest.keyClick(view, Qt.Key.Key_Up)
+        self.assertEqual(view.top, 0x80000000 - columns)
+        self.page.go(0xFFFFFFFF, False)
+        self.assertLessEqual(view.top + view.size_shown, 1 << 32)
+        self.page.address.setText("nonsense")
+        self.page.enter_address()
+        self.assertEqual(view.cursor, 0xFFFFFFFF)
+        self.page.space.setCurrentIndex(1)
+        self.assertEqual(view.limit, 1 << 40)
 
 
 if __name__ == "__main__":

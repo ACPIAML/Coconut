@@ -90,6 +90,7 @@ everything at the end.
 | Ctrl+S | Save a screenshot |
 | Ctrl+R | Repeat the last program, see [programs.md](programs.md) |
 | Ctrl+L | Show or hide the boot log, a tab of the side panel |
+| Ctrl+M | Show or hide the debugger, another tab |
 | Ctrl+D | Show or hide the debug board, another tab |
 
 The mouse is the touch panel. The button below the screen is the home button;
@@ -133,6 +134,27 @@ is a FAT32 disk in raw or qcow2 format.
 - **Read-only** in the same menu protects it, like the switch on some sticks. It
   can only be changed while nothing is plugged in.
 - Dumps of an IHU are always read-only.
+
+## Debugger
+
+The **Debugger** tab shows the registers and the memory of the IHU four times a
+second, while it runs or is paused. It only reads. Bytes that change are marked
+for a moment.
+
+- Enter a hexadecimal address, or double-click a register to go to the address
+  in it. The mouse wheel, the arrow keys and Page Up and Page Down move on.
+- **Virtual** addresses are those that programs use. Below 80000000, they belong
+  to the program that the chosen core is running at that moment, so what is shown
+  there can jump from one program to another. **Physical** addresses always mean
+  the same place.
+- Right-click a byte to follow the address stored there, to watch it, or to copy
+  what is shown.
+- **Watched** addresses are saved with the IHU. Right-click one to go to it or to
+  remove it.
+- Devices are not shown, because reading one can change what it does.
+
+While the IHU runs, the registers are a rough picture: they were not all read at
+exactly the same moment. Pause it for exact ones.
 
 ## Debug board
 

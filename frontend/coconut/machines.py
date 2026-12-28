@@ -145,6 +145,7 @@ class Machine:
     debug_port: int = 0         # 0: off
     debug_wait: bool = False
     debug_board: bool = False   # connected
+    watches: list = field(default_factory=list)     # see debugger.py
 
     def file(self, slot):
         return self.storage.get(slot, {}).get("path", "")

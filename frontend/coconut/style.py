@@ -94,6 +94,10 @@ QMenu::separator { height: 1px; background: %(line)s; margin: 4px 6px; }
     border-radius: 6px; padding: 4px; outline: 0; }
 #snapshots::item { padding: 7px 8px; border-radius: 4px; }
 #snapshots::item:selected { background: %(chosen)s; color: %(text)s; }
+#values { background: transparent; border: 1px solid %(line)s;
+    border-radius: 6px; padding: 4px; outline: 0; }
+#values::item { padding: 2px 6px; }
+#values::item:selected { background: %(chosen)s; }
 #line { background: %(line)s; border: 0; }
 #tabs { background: transparent; }
 #tabs::tab { background: transparent; color: %(soft)s; border: 0;
