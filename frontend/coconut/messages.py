@@ -1,7 +1,4 @@
-"""The messages between the IHU and its sub-CPU, and what they mean.
-
-docs/firmware.md tells more about them.
-"""
+"""The messages between the IHU and its sub-CPU, and what they mean."""
 from dataclasses import dataclass
 import re
 

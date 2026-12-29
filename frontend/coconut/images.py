@@ -1,6 +1,6 @@
 """Recognise dumps by what is in them, whatever their file names are.
 
-The checks follow docs/dump-spec.md. Dumps are only ever read.
+Dumps are only ever read.
 """
 from dataclasses import dataclass, field
 from pathlib import Path

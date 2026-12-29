@@ -82,7 +82,7 @@ fi
 if [[ -z $qspi ]]; then
     qspi=$root/firmware/qspi.bin
     if [[ ! -f $qspi ]]; then
-        echo "No QSPI flash dump at $qspi: see docs/dump-spec.md" >&2
+        echo "No QSPI flash dump at $qspi" >&2
         exit 1
     fi
     if [[ -f $emmc ]]; then

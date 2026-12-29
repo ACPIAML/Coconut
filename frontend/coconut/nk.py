@@ -2,7 +2,7 @@
 
 An image is changed for one start only. Nothing here writes to a dump: the
 parts of the image that differ go to a new file, and the rest is still read
-from the dump. See docs/firmware.md for the format.
+from the dump.
 """
 import array
 from dataclasses import dataclass

@@ -13,4 +13,4 @@ The Coconut window finds dumps by their contents, whatever their names are.
 | `EMMC` | eMMC: Windows CE and the applications |
 | `HDD.qcow2` | Hard disk, optional, see `tools/make_hdd.py` |
 
-[docs/dump-spec.md](../docs/dump-spec.md) describes how to make the dumps.
+Coconut shows how to make the dumps when you add an IHU.

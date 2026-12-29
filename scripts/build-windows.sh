@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Configure (first run only) and build QEMU as a Windows program.
-# Runs in the UCRT64 shell of MSYS2, see docs/development.md.
+# Runs in the UCRT64 shell of MSYS2.
 #   COCONUT_BUILD  build directory (default build/qemu-windows)
 #   JOBS           parallel jobs   (default: all processors)
 set -euo pipefail

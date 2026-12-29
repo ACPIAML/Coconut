@@ -2,6 +2,7 @@
 /firmware/*
 !/firmware/README.md
 /build/
+/docs/
 /*.img
 *.log
 __pycache__/

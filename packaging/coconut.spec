@@ -7,7 +7,6 @@ data = [
     (ROOT / "build/qemu", "qemu"),
     (ROOT / "agent/coconut-agent.exe", "agent"),
     (ROOT / "agent/qt-install.exe", "agent"),
-    (ROOT / "docs", "docs"),
     (ROOT / "LICENSE", "."),
 ]
 analysis = Analysis(
