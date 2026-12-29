@@ -23,7 +23,7 @@ from . import INSTALLED, images, machines, style
 from .agent import AgentError, selection
 from .debug import DebugPage
 from .car import CarPage
-from .debugger import DebuggerPage
+from .debugger import DebuggerWindow
 from .editor import EmulatorSettings, safe_identify
 from .log import LogPage
 from .package import is_package
@@ -33,6 +33,7 @@ from .screen import ScreenView
 from .session import (FAILED, OFF, PAUSED, RUNNING, STARTING, STATE_NAMES,
                       STOPPING, Session, discard_changes)
 from .snapshots import Snapshots
+from .subcpu import SubCpuPage
 from .wizard import IhuWizard
 
 STATE_COLOURS = {OFF: "soft", STARTING: "warn", RUNNING: "good",
@@ -251,6 +252,8 @@ class Window(QMainWindow):
                 saved["geometry"].encode()))
         self.panel.open(saved.get("panel_page"))
         self.panel_button.setChecked(saved.get("panel", True))
+        if "debugger" in saved:
+            self.debugger.set_place(saved["debugger"])
         self.clock = QTimer(self, interval=1000)
         self.clock.timeout.connect(self.tick)
         self.clock.start()
@@ -346,8 +349,12 @@ class Window(QMainWindow):
         self.stack.addWidget(self.overview)
         self.split.addWidget(self.stack)
         # Further pages go here, see SidePanel for what they need
-        self.panel = SidePanel(LogPage(), CarPage(), DebuggerPage(),
+        self.log_page = LogPage()
+        self.log_page.place_chosen.connect(self.show_place)
+        self.panel = SidePanel(self.log_page, CarPage(), SubCpuPage(),
                                DebugPage())
+        self.debugger = DebuggerWindow()
+        self.debugger.shown.connect(self.debugger_button.setChecked)
         self.panel.closed.connect(
             lambda: self.panel_button.setChecked(False))
         holder = QWidget()
@@ -374,8 +381,8 @@ class Window(QMainWindow):
                              ("Ctrl+R", self.run_again),
                              ("Ctrl+L", lambda: self.toggle_page("log")),
                              ("Ctrl+K", lambda: self.toggle_page("car")),
-                             ("Ctrl+M",
-                              lambda: self.toggle_page("debugger")),
+                             ("Ctrl+U", lambda: self.toggle_page("subcpu")),
+                             ("Ctrl+M", self.debugger_button.click),
                              ("Ctrl+D", lambda: self.toggle_page("debug"))):
             QShortcut(QKeySequence(keys), self, activated=action)
 
@@ -429,6 +436,9 @@ class Window(QMainWindow):
                                     "Snapshots (F7)", self.snapshots)
         self.shot_button = tool("Screenshot", "camera",
                                 "Save a screenshot (Ctrl+S)", self.screenshot)
+        self.debugger_button = tool("Debugger", "console",
+                                    "Debugger (Ctrl+M)", self.show_debugger)
+        self.debugger_button.setCheckable(True)
         self.panel_button = tool("Side panel", "panel", "Side panel")
         self.panel_button.setCheckable(True)
         self.panel_button.toggled.connect(self.show_panel)
@@ -441,7 +451,8 @@ class Window(QMainWindow):
         self.more_button.setMenu(self.more_menu)
         self.tools = [self.pause_button, self.restart_button, self.app_button,
                       self.usb_button, self.snapshot_button, self.shot_button,
-                      self.panel_button, self.more_button]
+                      self.debugger_button, self.panel_button,
+                      self.more_button]
         return head
 
     def change_scheme(self):
@@ -461,6 +472,7 @@ class Window(QMainWindow):
         for button in self.tools:
             button.setIcon(style.icon(button.property("icon_name")))
         self.panel.restyle()
+        self.debugger.restyle()
         if self.session:
             self.refresh()
 
@@ -475,6 +487,8 @@ class Window(QMainWindow):
             session = Session(self.library, machine, self)
             session.changed.connect(lambda: self.on_changed(session))
             session.note.connect(self.say)
+            session.debugger.hit.connect(
+                lambda: self.stopped_at_breakpoint(session))
             self.sessions[machine.id] = session
         return self.sessions[machine.id]
 
@@ -497,6 +511,7 @@ class Window(QMainWindow):
         else:
             self.session = None
             self.panel.show_session(None)
+            self.debugger.show_session(None)
         self.pages.setCurrentIndex(1 if self.library.machines else 0)
         self.list.setFocus()
 
@@ -504,6 +519,7 @@ class Window(QMainWindow):
         if item:
             self.session = item.data(Qt.ItemDataRole.UserRole)
             self.panel.show_session(self.session)
+            self.debugger.show_session(self.session)
             self.refresh()
 
     def list_menu(self, position):
@@ -621,6 +637,27 @@ class Window(QMainWindow):
                                           bool(self.session.log))
         self.panel_button.setEnabled(present)
         self.panel_holder.setVisible(wanted and present)
+        self.debugger_button.setEnabled(present)
+
+    def show_debugger(self, wanted=True):
+        if wanted and self.debugger_button.isEnabled():
+            self.debugger.show()
+            self.debugger.setWindowState(
+                self.debugger.windowState() & ~Qt.WindowState.WindowMinimized)
+            self.debugger.raise_()
+            self.debugger.activateWindow()
+        else:
+            self.debugger.close()
+
+    def show_place(self, address, program):
+        """Something in the log was chosen"""
+        self.show_debugger()
+        self.debugger.go(address, False, program)
+
+    def stopped_at_breakpoint(self, session):
+        """Without the window, it would only seem to hang"""
+        if session is self.session and not self.debugger.isVisible():
+            self.show_debugger()
 
     def say(self, text):
         self.toast.setText(text)
@@ -663,6 +700,7 @@ class Window(QMainWindow):
             self.start()
 
     def pause(self):
+        """Also goes on"""
         if self.session and self.session.state in (RUNNING, PAUSED):
             self.session.toggle_pause()
 
@@ -964,6 +1002,8 @@ class Window(QMainWindow):
             self.forget(machine)
             self.drop_screens(self.session)
             self.panel.show_session(None)
+            self.debugger.show_session(None)
+            self.debugger.console.forget(self.session)
             self.sessions.pop(machine.id).deleteLater()
             self.fill_list()
 
@@ -992,6 +1032,8 @@ class Window(QMainWindow):
         settings["geometry"] = bytes(self.saveGeometry().toBase64()).decode()
         settings["panel"] = self.panel_button.isChecked()
         settings["panel_page"] = self.panel.current
+        settings["debugger"] = self.debugger.place()
+        self.debugger.close()
         if self.session:
             settings["last"] = self.session.machine.id
         try:

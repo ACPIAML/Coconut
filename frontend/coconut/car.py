@@ -10,13 +10,11 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFrame,
                                QToolTip, QVBoxLayout, QWidget)
 
 from . import style
+from .messages import GEARS, IGNITION
 from .session import OFF, RUNNING
 
 TOP_SPEED = 250
-GEARS = (("P", 0, "Park"), ("R", 2, "Reverse"), ("N", 3, "Neutral"),
-         ("D", 1, "Drive"))
 PARK, DRIVE, REVERSE = 0, 1, 2
-IGNITION = ("Abandoned", "Inactive", "Convenience", "Active", "Driving")
 SWITCHES = (("night", "Night"), ("locked", "Locked"),
             ("low-fuel", "Low fuel"))
 HELP = """What you set here is what the IHU hears from the car. It keeps \

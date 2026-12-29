@@ -152,6 +152,12 @@
   "car": {
     "path": "/machine/car"
   },
+  "subcpu": {
+    "path": "/chardevs/subcpu"
+  },
+  "execution": {
+    "path": "/machine/execution"
+  },
   "debug_board": {
     "device": "volvo-ihu-debug-board",
     "path": "/machine/debug-board",
@@ -171,6 +177,17 @@
     }
   },
   "options": [
+    {
+      "id": "application_partition",
+      "name": "Application partition",
+      "description": "Automatic uses the other eMMC partition if the one selected in flash has no applications.",
+      "default": "auto",
+      "choices": [
+        {"id": "auto", "name": "Automatic"},
+        {"id": "2", "name": "Partition 2 (copy 1)"},
+        {"id": "3", "name": "Partition 3 (copy 2)"}
+      ]
+    },
     {
       "id": "cores",
       "name": "Processor cores",

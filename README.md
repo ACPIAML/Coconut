@@ -19,6 +19,8 @@ and on Linux.
 | ✅ | Touch with one finger, and the click when you tap |
 | ✅ | Sound, hard disk, USB sticks |
 | ✅ | Running your own programs and app packages in the IHU |
+| ✅ | A live view of its programs, memory, and messages with the car |
+| ✅ | A debugger with breakpoints, steps, backtraces and names of functions |
 | ✅ | Snapshots: save the running IHU, and go on from there in seconds |
 | ✅ | Internet over the PC, shown as Wi-Fi. Off by default. No online app has been tried yet |
 | ❌ | Navigation: needs the map partition of the hard disk, which has not been dumped yet |

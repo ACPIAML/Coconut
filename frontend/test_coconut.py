@@ -20,10 +20,10 @@ from PySide6.QtWidgets import QApplication
 
 from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
-from coconut import (agent, bridge, car, debug, debugger, engine, images, log,
-                     lzx, machines, memory, nk, package, panel, patched,
-                     session, style, window,
-                     wizard)
+from coconut import (agent, arm, bridge, car, ce, commands, debug, debugger,
+                     engine, execution, images, log, lzx, machines, memory,
+                     messages, nk, package, panel, patched, session, style,
+                     subcpu, symbols, window, wizard)
 from coconut.rfb import Rfb
 from coconut.screen import ScreenView
 
@@ -39,6 +39,16 @@ def boot_sector(sectors, name=b"APL        "):
     disk[510:512] = b"\x55\xaa"
     disk[8 * 512:8 * 512 + 12] = name + b"\x10"
     return bytes(disk)
+
+
+def boot_area(bank):
+    sector = bytearray(0x10000)
+    struct.pack_into(">7I", sector, 0x60, 2, 1, bank, 0, 1, 0, 0)
+    struct.pack_into(">I", sector, 0x7c, ~sum(sector[0x60:0x7c]) & 0xffffffff)
+    total = sum(value for value, in struct.iter_unpack(">I", sector[:-8]))
+    struct.pack_into(">2I", sector, 0xfff8, total & 0xffffffff,
+                     ~total & 0xffffffff)
+    return sector
 
 
 class Folder(unittest.TestCase):
@@ -152,6 +162,24 @@ class MachineTests(Folder):
         machine.debug_port = 1234
         self.assertEqual(machines.prepare(library, machine)["args"],
                          ["-gdb", "tcp:127.0.0.1:1234", "-S"])
+
+    def test_application_pairing_uses_backup(self):
+        flash = bytearray(b"\xff" * 0x200000)
+        flash[0x1f0000:] = boot_area(2)
+        disk = bytearray(32 * 512)
+        struct.pack_into("<II", disk, 470, 1, 15)
+        struct.pack_into("<II", disk, 486, 16, 15)
+        disk[512:16 * 512] = boot_sector(15)
+        disk[16 * 512:31 * 512] = boot_sector(15, b"EMPTY      ")
+        with io.BytesIO(disk) as emmc:
+            machines.match_qspi.match_applications(flash, emmc, lambda _: None)
+            self.assertEqual(flash[0x1e0000:0x1f0000], b"\xff" * 0x10000)
+            self.assertEqual(flash[0x1f0000:], boot_area(1))
+            flash[0x1e0000:0x1f0000] = boot_area(2)
+            machines.match_qspi.match_applications(
+                flash, emmc, lambda _: None, "3")
+            self.assertEqual(flash[0x1e0000:0x1f0000], boot_area(2))
+            self.assertEqual(flash[0x1f0000:], boot_area(1))
 
     def test_gdb_in_the_setup(self):
         app = QApplication.instance() or QApplication([])
@@ -680,7 +708,15 @@ class PanelTests(Folder):
             main.toggle_page("log")
             self.assertEqual(main.panel_button.isChecked(), wanted)
             self.assertEqual(main.panel_holder.isHidden(), not wanted)
+        # The debugger is a window of its own, which ends with this one
+        main.debugger_button.click()
+        self.assertTrue(main.debugger.isVisible())
+        main.debugger.close()
+        self.assertFalse(main.debugger_button.isChecked())
+        main.session.debugger.hit.emit()
+        self.assertTrue(main.debugger.isVisible())
         main.close()
+        self.assertFalse(main.debugger.isVisible())
         self.assertTrue(library.settings["panel"])
         self.assertTrue(app)
 
@@ -1017,7 +1053,7 @@ class DebuggerTests(Folder):
         self.lines, self.held = [], None
         self.contents = bytearray(range(256)) * 32      # from 0x40000000
         self.session.execute = self.execute
-        self.page = debugger.DebuggerPage()
+        self.page = debugger.DebuggerWindow()
         self.addCleanup(self.page.deleteLater)
         self.page.resize(420, 700)
         self.page.show()
@@ -1050,6 +1086,11 @@ class DebuggerTests(Folder):
             return "Host virtual address for 0x40000000 (ram) is 0x7f\n" \
                 if address >> 28 == 4 else "Memory at address is not RAM\n"
         count = int(rest[0][1:-2])
+        if rest[0].endswith("w"):
+            data = self.contents[address - 0x40000000:][:count * 4]
+            return "\r\n".join(f"{address + i * 4:016x}: 0x{w:08x}"
+                               for i, (w,) in enumerate(
+                                   struct.iter_unpack("<I", data)))
         data = self.contents[address - 0x40000000:][:count]
         return "\r\n".join(
             f"{address + i:016x}:" + "".join(f" {b:#04x}"
@@ -1154,6 +1195,598 @@ class DebuggerTests(Folder):
         self.assertEqual(view.cursor, 0xFFFFFFFF)
         self.page.space.setCurrentIndex(1)
         self.assertEqual(view.limit, 1 << 40)
+
+
+class WindowsTests(Folder):
+    """A small kernel: NK.EXE with nk.exe and k.dll, and a.exe with b.dll"""
+    KERNEL, PROGRAM = 0x80001000, 0x80003000
+    LIBRARY, DRIVER = 0x80005000, 0x80005100
+    TABLE = 0x80006000
+
+    def setUp(self):
+        super().setUp()
+        self.app = QApplication.instance() or QApplication([])
+        self.session = session.Session(machines.Library(), machines.Machine(
+            "x", "X", "volvo-spa-ihu", {}))
+        self.session.execute = self.execute
+        self.ram = bytearray(0x10000)               # at 80000000
+        self.data = bytearray(0x1000)               # at fffff000
+        self.core_1 = bytearray(0x1000)             # at fffd9000
+        self.asked = 0
+        texts = 0x80008000
+
+        def text(name):
+            nonlocal texts
+            raw = name.encode("utf-16-le") + b"\0\0"
+            start = texts & 0xffff
+            self.ram[start:start + len(raw)] = raw
+            texts += 0x40
+            return start | 0x80000000
+
+        put = self.put
+        put(0x80000040, 0x43454345, 0x80000800)
+        put(0x80000800 + 84, 7, 0, 0, 0, 0x80000a00, 0x80000a40, 0, 0)
+        self.ram[0xa00:0xa07] = b"nk.exe\0"
+        put(0x80000a40, 1, 0, 0x80000000, 0, 0, 0x6000)
+        for address, following, number, name, base, size in (
+                (self.KERNEL, self.PROGRAM, 1, "NK.EXE", 0x80000000,
+                 0x80000000),
+                (self.PROGRAM, self.KERNEL, 2, "a.exe", 0x10000, 0x8000)):
+            put(address, following, 0, 0, number)
+            put(address + ce.NAME, text(name))
+            put(address + ce.TABLE, self.TABLE)
+            put(address + ce.BASE, base, size)
+        for address, name, base in ((self.LIBRARY, "b.dll", 0x40010000),
+                                    (self.DRIVER, "k.dll", 0x80004000)):
+            put(address + 8, address)
+            put(address + ce.MODULE_BASE, base)
+            put(address + ce.MODULE_SIZE, 0x1000)
+            put(address + ce.MODULE_NAME, text(name))
+        # The kernel has both in its list. The program has its own entry
+        head = self.KERNEL + ce.MODULES
+        put(head, self.LIBRARY, self.DRIVER)
+        put(self.LIBRARY, self.DRIVER, head)
+        put(self.DRIVER, head, self.LIBRARY)
+        head, entry = self.PROGRAM + ce.MODULES, 0x80005200
+        put(head, entry, entry)
+        put(entry, head, head, self.LIBRARY)
+        # a.exe has 1 page at 10000, and another in 40100000
+        put(self.TABLE, 0x40006c01)
+        put(self.TABLE + 0x401 * 4, 0x40000002)
+        put(0x80006c00 + 0x10 * 4, 0x4000a002)
+        self.ram[0xa000:0xa004] = b"CODE"
+        put(ce.PROCESSES, self.KERNEL)
+        # The second core has started as the first of the others
+        put(ce.KERNEL_DATA + ce.CORE_NUMBER, 0, 0, self.PROGRAM,
+            self.KERNEL)
+        put(ce.OTHER_CORES + ce.CORE_NUMBER, 1, 0, self.PROGRAM,
+            self.PROGRAM)
+        self.windows = ce.Windows(self.session)
+
+    def part(self, address):
+        for start, data in ((0x80000000, self.ram), (0xffffc000, self.data),
+                            (0xfffd9000, self.core_1)):
+            if start <= address < start + len(data):
+                return data, address - start
+        return None, 0
+
+    def put(self, address, *values):
+        data, offset = self.part(address)
+        struct.pack_into(f"<{len(values)}I", data, offset, *values)
+
+    def execute(self, command, reply=None, **arguments):
+        if command != "human-monitor-command":
+            reply([{}, {}], None)
+            return
+        self.asked += 1
+        name, *rest = arguments["command-line"].split()
+        places = {0x80000000: 0x40000000, 0xffffc000: 0x50000000,
+                  0xfffd9000: 0x60000000}
+        if name == "info":
+            reply("R14=40010004 R15=80004010 PSR=600001d3", None)
+            return
+        address = int(rest[-1], 16)
+        if name == "gva2gpa":
+            for start, place in places.items():
+                if self.part(address)[0] is self.part(start)[0] and \
+                        self.part(address)[0]:
+                    reply(f"gpa: {address - start + place:#x}", None)
+                    return
+            reply("Unmapped", None)
+        elif name == "gpa2hva":
+            reply("Host virtual address for", None)
+        else:
+            start = next(v for v, p in places.items() if p == address
+                         & 0xf0000000)
+            data, offset = self.part(start)
+            offset += address & 0xffffff
+            count, size = int(rest[0][1:-2]), 4 if rest[0][-1] == "w" else 1
+            values = struct.unpack_from(f"<{count}{'I' if size == 4 else 'B'}",
+                                        data, offset)
+            reply("0: " + " ".join(f"{v:#0{size * 2 + 2}x}"
+                                   for v in values), None)
+
+    def refresh(self):
+        result = []
+        self.windows.refresh(2, result.append)
+        return result[0]
+
+    def test_programs_and_modules(self):
+        self.assertIsNone(self.refresh())
+        kernel, program = self.windows.processes
+        self.assertEqual([m.name for m in kernel.modules],
+                         ["nk.exe", "k.dll"])
+        self.assertEqual((program.name, program.id), ("a.exe", 2))
+        self.assertEqual([m.name for m in program.modules], ["b.dll"])
+        # A core in the kernel still sees the memory of the last program
+        self.assertEqual(self.windows.cores, [(program, kernel),
+                                              (program, program)])
+        for address, text in (
+                (0x80004010, "k.dll + 10"), (0x80000010, "nk.exe + 10"),
+                (0x40010004, "b.dll + 4"), (0x10abc, "a.exe + ABC"),
+                (0x50000000, "")):
+            self.assertEqual(self.windows.describe(address, program), text)
+        for text, address in (("B.dll+0x10", 0x40010010), ("k", 0x80004000),
+                              ("a.exe + 4", 0x10004), ("c.dll", None),
+                              ("b.dll+", None)):
+            self.assertEqual(self.windows.parse(text, program), address)
+
+    def test_what_is_known_is_not_read_again(self):
+        self.refresh()
+        first, self.asked = self.asked, 0
+        self.refresh()
+        self.assertLess(self.asked, first)
+        self.put(self.PROGRAM + ce.MODULES, *[self.PROGRAM + ce.MODULES] * 2)
+        self.refresh()
+        self.assertEqual(self.windows.processes[1].modules, [])
+
+    def test_no_windows_yet(self):
+        self.put(ce.PROCESSES, 0)
+        self.assertIn("not started", self.refresh())
+        self.assertFalse(self.windows.busy)
+        # A list that never ends
+        self.put(ce.PROCESSES, self.KERNEL)
+        self.put(self.PROGRAM, self.PROGRAM)
+        self.assertIsNotNone(self.refresh())
+
+    def test_memory_of_a_program(self):
+        self.refresh()
+        table = self.windows.named("a.exe").table
+        self.assertEqual(table, 0x40006000)
+        result = []
+        for address in (0x10000, 0x11000, 0x4010a000, 0x80006000):
+            memory.read(self.session, address, 4, False, 0,
+                        lambda pieces, _: result.append(pieces[0][1]), table)
+        self.assertEqual(result, [b"CODE", None, b"CODE",
+                                  struct.pack("<I", 0x40006c01)])
+
+    def test_page(self):
+        page = debugger.DebuggerWindow()
+        self.addCleanup(page.deleteLater)
+        page.show()
+        page.show_session(self.session)
+        self.session.qmp_ready = True
+        self.session.set_state(session.RUNNING)
+        page.windows.processes = [ce.Process(0, 1, "early.exe", 0, 0, None)]
+        page.windows.busy = True
+        page.ask_programs()
+        self.assertEqual(page.space.itemText(2), "early.exe")
+        page.windows.busy = False
+        page.ask_programs()
+        page.ask()
+        self.assertEqual(page.where.text(),
+                         "NK.EXE\nPC k.dll + 10  ·  LR b.dll + 4")
+        page.space.choose(False, "a.exe")
+        page.address.setText("a.exe")
+        page.enter_address()
+        page.ask()
+        self.assertEqual(page.view.data[0x10000], ord("C"))
+        self.assertEqual(page.status.text(), "a.exe  ·  a.exe + 0")
+        page.programs.set_processes(page.windows.processes)
+        page.programs.filter.setText("b.dll")
+        tree = page.programs.tree
+        self.assertEqual([tree.topLevelItem(i).isHidden() for i in (0, 1)],
+                         [True, False])
+        page.programs.activate(tree.topLevelItem(1).child(0))
+        self.assertEqual((page.view.cursor, page.space.process),
+                         (0x40010000, "a.exe"))
+        # A watch keeps its program, also when that has ended
+        page.watches.append({"name": "", "address": 0x10000,
+                             "physical": False, "type": "32 bits",
+                             "process": "a.exe"})
+        page.save_watches()
+        page.ask()
+        self.assertIn("45444F43", page.table.item(0, 1).text())
+        self.put(self.PROGRAM + ce.NAME, 0x80000a80)
+        page.ask_programs()
+        page.ask()
+        self.assertEqual(page.table.item(0, 1).text(), debugger.NOT_RUNNING)
+        self.session.qmp_ready = False
+        self.session.set_state(session.OFF)
+        self.assertIsNone(page.windows)
+
+
+class ArmTests(unittest.TestCase):
+    def test_text(self):
+        for word, expected in (
+                (0xe92d40f0, ("push", "{r4-r7, lr}")),
+                (0xe24dd00c, ("sub", "sp, sp, #0xc")),
+                (0xe5943004, ("ldr", "r3, [r4, #4]")),
+                (0xe12fff1e, ("bx", "lr")),
+                (0xeb000002, ("bl", "0x1010"))):
+            self.assertEqual(arm.text(word, 0x1000), expected)
+        self.assertEqual(arm.branch_target(0xeb000002, 0x1000), 0x1010)
+        self.assertTrue(arm.is_call(0xeb000002))
+        self.assertFalse(arm.is_call(0xea000002))
+
+    def unwind(self, code, at, stack):
+        """The registers of the caller, of a function at 1000 with its stack at
+        2000"""
+        space = {0x1000 + i * 4: w for i, w in enumerate(code)}
+        space.update({0x2000 + i * 4: w for i, w in enumerate(stack)})
+        regs = [0] * 13 + [0x2000, 0x9999, 0x1000 + at * 4]
+        work, answer = arm.unwind(0x1000, 2, regs), None
+        while True:
+            try:
+                address, size = work.send(answer)
+            except StopIteration:
+                return regs
+            answer = b"".join(struct.pack("<I", space.get(address + i, 0))
+                              for i in range(0, size, 4))
+
+    def test_unwind(self):
+        code = [0xe92d4010, 0xe24dd008,         # push {r4, lr}; sub sp, sp, #8
+                0xe3a00000, 0xe28dd008, 0xe8bd8010]
+        for at, stack in ((0, []), (1, [4, 0x5000]), (2, [0, 0, 4, 0x5000]),
+                          (3, [0, 0, 4, 0x5000]), (4, [4, 0x5000])):
+            regs = self.unwind(code, at, stack)
+            self.assertEqual(regs[arm.PC], 0x5000 if at else 0x9999)
+            self.assertEqual(regs[arm.SP], 0x2000 + len(stack) * 4)
+            self.assertEqual(regs[4], 4 if at else 0)
+
+
+class SymbolTests(Folder):
+    def test_files_with_names(self):
+        path = self.folder / "names"
+        for text, expected in (
+                (" Preferred load address is 10000000\r\n"
+                 " 0001:00000010  ?Run@App@@QAAXXZ  10001010 f  app.obj\r\n",
+                 {0x1010: "?Run@App@@QAAXXZ"}),
+                ('"Name","Location","Namespace"\n"Run","40001010","App"\n'
+                 '"FUN_40001020","40001020","Global"\n', {0x1010: "App::Run"}),
+                ("0x40001010 Run\n40001020 T Stop\n",
+                 {0x1010: "Run", 0x1020: "Stop"})):
+            path.write_text(text, newline="")
+            self.assertEqual(symbols.read_file(path, 0x40000000), expected)
+        path.write_text("nothing")
+        with self.assertRaises(ValueError):
+            symbols.read_file(path, 0)
+
+    def test_nearest(self):
+        module = SimpleNamespace(name="b.dll", base=0x40010000)
+        table = symbols.Table(module, None)
+        table.count, table.pages = 2, {0: [symbols.Function(0x10, 0x20, 1),
+                                           symbols.Function(0x30, 0x10, 1)]}
+        table.names = {0x10: "Open"}
+        table.index()
+        for offset, expected in ((0x10, ("Open", 0)), (0x2c, ("Open", 0x1c)),
+                                 (0x34, ("sub_40010030", 4)), (0x50, None)):
+            self.assertEqual(table.nearest(offset), expected)
+
+
+class ExecutionTests(WindowsTests):
+    """Uses its small kernel. a.exe is on core 1"""
+    def setUp(self):
+        super().setUp()
+        self.properties, self.commands, self.hits = {}, [], ""
+        self.registers = {}
+        self.session.qmp_ready = True
+        self.session.state = session.RUNNING
+        self.debugger = self.session.debugger
+        self.debugger.cores = 2
+        self.places = []
+        self.console = commands.Commands(
+            self.debugger, lambda *place: self.places.append(place))
+        # b.dll has one function at 100: push {r4, lr}; mov r0, #0; pop
+        self.library = bytearray(0x1000)
+        struct.pack_into("<3I", self.library, 0x100, 0xe92d4010, 0xe3a00000,
+                         0xe8bd8010)
+
+    def execute(self, command, reply=None, **arguments):
+        reply = reply or (lambda *_: None)
+        if command == "qom-set":
+            self.properties[arguments["property"]] = arguments["value"]
+            reply({}, None)
+        elif command == "qom-get":
+            reply(self.hits, None)
+        elif command in ("stop", "cont"):
+            self.commands.append(command)
+            reply({}, None)
+        elif self.registers and \
+                arguments.get("command-line", "").startswith("info reg"):
+            reply(" ".join(f"{n}={v:08x}"
+                           for n, v in self.registers.items()), None)
+        else:
+            super().execute(command, reply, **arguments)
+
+    def part(self, address):
+        if 0x40010000 <= address < 0x40011000 and hasattr(self, "library"):
+            return self.library, address - 0x40010000
+        return super().part(address)
+
+    def do(self, line):
+        before = len(self.session.log)
+        self.console.do(line)
+        for _ in range(20):
+            QTest.qWait(1)
+        return list(self.session.log)[before:]
+
+    def test_hits(self):
+        self.assertEqual(execution.parse_hits(
+            "break 1 2 40010100\nwatch 0 3 1000 2000 w\nstep 2 30"), [
+                execution.Hit("break", 1, 0x40010100, 2),
+                execution.Hit("watch", 0, 0x1000, 3, 0x2000, "w"),
+                execution.Hit("step", 2, 0x30)])
+
+    def value(self, text):
+        found = []
+        context = execution.Context(0, [5, 0x10000] + [0] * 14, 0)
+        self.debugger.run(self.debugger.evaluate(text, context), found.append)
+        return found[0]
+
+    def test_values(self):
+        for text, expected in (
+                ("r0 == 5 && r1 != 0", 1), ("10 + 2 * 3", 0x16),
+                ("(1 + 2) << 4", 0x30), ("-1", 0xffffffff), ("0n10", 10),
+                ("!r0 || pc", 0)):
+            self.assertEqual(self.value(text), expected)
+        for text in ("1 +", "(1", "r0 r1", "1 ; 2"):
+            self.assertIsInstance(self.value(text), execution.Problem)
+
+    def test_places(self):
+        self.refresh()
+        self.debugger.windows = self.windows
+        add = self.debugger.add
+        table = self.windows.processes[1].table
+        for entry, expected in (
+                (add(module="b.dll", offset=0x100), [(0x40010100, 0)]),
+                (add(module="A.EXE", offset=0x10), [(0x10010, table)]),
+                (add(module="late.dll", offset=0), [])):
+            self.assertEqual(self.debugger.resolve(entry), expected)
+        with self.assertRaises(execution.Problem):
+            add(0x40010101)
+        number = self.debugger.breakpoints[0]["number"]
+        self.assertIn(f"{number} x 40010100 1 0",
+                      self.properties["breakpoints"].splitlines())
+        self.debugger.remove(*list(self.debugger.breakpoints))
+        self.assertEqual(self.properties["breakpoints"], "")
+
+    def stop_at(self, pc, hits):
+        self.registers = {"R13": 0x40010800, "R14": 0x40010104, "R15": pc,
+                          "PSR": 0x10}
+        self.hits = hits
+        self.session.state = session.PAUSED
+        self.assertTrue(self.debugger.machine_stopped())
+        for _ in range(100):
+            if self.debugger.paused:
+                break
+            QTest.qWait(5)
+
+    def test_stop_and_go_on(self):
+        self.do("b b.dll+100")
+        number = self.debugger.breakpoints[0]["number"]
+        self.stop_at(0x40010100, f"break 1 {number} 40010100")
+        self.assertTrue(self.debugger.paused)
+        self.assertEqual(self.debugger.context.core, 1)
+        text = "\n".join(self.session.log)
+        self.assertIn(f"[Debugger] Breakpoint {number} at", text)
+        self.assertIn("  #0   40010100", text)
+        # The core first leaves the breakpoint
+        self.do("g")
+        self.assertEqual(self.properties["step"], 0)
+        self.assertNotIn("cont", self.commands)
+
+    def test_condition_that_is_not_met(self):
+        self.do("b b.dll+100 if r0 == 1")
+        number = self.debugger.breakpoints[0]["number"]
+        self.stop_at(0x40010100, f"break 1 {number} 40010100")
+        self.assertFalse(self.debugger.paused)
+        self.assertNotIn("Breakpoint", "\n".join(
+            l for l in self.session.log if l.startswith("[Debugger]")))
+
+    def test_commands(self):
+        self.assertIn("no command", self.do("nonsense")[-1])
+        self.assertTrue(any("bt, k" in line for line in self.do("help")))
+        self.assertIn("00000016", self.do("? 10 + 6")[-1])
+        self.assertIn("paused", self.do("s")[-1])
+        self.do("w 80000100 4 w")
+        entry = self.debugger.breakpoints[-1]
+        self.assertEqual((entry["kind"], entry["module"], entry["offset"],
+                          entry["size"]), ("w", "nk.exe", 0x100, 4))
+        self.do("bd all")
+        self.assertFalse(entry["on"])
+        self.do("bc all")
+        self.assertEqual(self.debugger.breakpoints, [])
+
+    def test_breakpoint_just_after_going_on(self):
+        """The first answers are out of date when it is resumed meanwhile"""
+        run, tries = self.debugger.run, []
+
+        def first_is_lost(*rest):
+            tries.append(rest)
+            rest[4]() if len(tries) == 1 else run(*rest)
+
+        with mock.patch.object(self.debugger, "run", first_is_lost):
+            self.do("b b.dll+100")
+            QTest.qWait(40)
+        self.assertEqual(len(self.debugger.breakpoints), 1)
+
+    def test_dialog_gives_the_same_as_the_console(self):
+        dialog = debugger.BreakpointDialog(None, ["a.exe"], "b.dll+100")
+        dialog.program.setCurrentText("a.exe")
+        dialog.condition.setText("r0 == 5")
+        dialog.go_on.setChecked(True)
+        self.assertEqual(dialog.command(),
+                         "b b.dll+100 in a.exe if r0 == 5 log")
+        self.do(dialog.command())
+        entry = self.debugger.breakpoints[0]
+        self.assertEqual((entry["process"], entry["condition"],
+                          entry["go_on"]), ("a.exe", "r0 == 5", True))
+        again = debugger.BreakpointDialog(None, [], entry=entry)
+        self.assertEqual((again.process, again.condition.text()),
+                         ("a.exe", "r0 == 5"))
+
+    def test_console(self):
+        console = log.Console()
+        console.show_session(self.session)
+        QTest.keyClicks(console.line, "? 1")
+        QTest.keyClick(console.line, Qt.Key.Key_Return)
+        self.assertIn("> ? 1", console.view.toPlainText())
+        QTest.keyClick(console.line, Qt.Key.Key_Up)
+        self.assertEqual(console.line.text(), "? 1")
+        # It follows new lines, unless the user has scrolled up
+        console.resize(300, 200)
+        console.show()
+        bar = console.view.verticalScrollBar()
+
+        def add():
+            console.add("\n".join(["short"] * 30 + ["long" * 100]))
+            console.flush()
+            QTest.qWait(5)
+
+        add()
+        add()
+        self.assertGreater(bar.maximum(), 0)
+        self.assertEqual(bar.value(), bar.maximum())
+        bar.setValue(3)
+        add()
+        self.assertEqual(bar.value(), 3)
+        console.forget(self.session)
+        self.assertEqual(console.commands, {})
+
+
+class SubCpuTests(Folder):
+    TEXT = "1500 < b801 \n2000 > a985 0de0\n2100 ! ad96 01\n2200 < 9504 03ff\n"
+
+    def setUp(self):
+        super().setUp()
+        self.app = QApplication.instance() or QApplication([])
+        self.session = session.Session(machines.Library(), machines.Machine(
+            "x", "X", "volvo-spa-ihu", {}))
+        self.answer, self.sent, self.refuse = (self.TEXT, None), [], None
+        self.session.execute = self.execute
+        self.page = subcpu.SubCpuPage()
+        self.addCleanup(self.page.deleteLater)
+        self.page.show_session(self.session)
+        self.session.qmp_ready = True
+        self.session.set_state(session.RUNNING)
+
+    def execute(self, command, reply=None, **arguments):
+        if command == "qom-get":
+            reply(*self.answer)
+        elif command == "qom-set":
+            self.sent.append(arguments["value"])
+            reply({}, self.refuse)
+
+    def shown(self):
+        model = self.page.model
+        return [[model.index(row, column).data() for column in range(4)]
+                for row in range(model.rowCount())]
+
+    def test_shows_and_filters(self):
+        self.session.listen()
+        self.assertEqual(self.shown(), [
+            ["2.00", "→", "a9 85", "Speed: 50 km/h"],
+            ["2.10", "✕", "ad 96", "Night: yes"],
+            ["2.20", "←", "95 04", "Play a tap sound: 3"]])
+        self.assertEqual(len(self.session.traffic), 4)
+        self.page.filter.setText("speed")
+        self.page.rebuild()
+        self.assertEqual(len(self.shown()), 1)
+        self.page.filter.setText("")
+        self.page.rebuild()
+        self.assertEqual(len(self.shown()), 4)
+        self.session.listen()
+        self.assertEqual(len(self.shown()), 8)
+        self.assertFalse(self.page.grab().isNull())
+        self.page.clear()
+        self.assertEqual((self.shown(), len(self.session.traffic)), ([], 0))
+
+    def test_follows_the_newest(self):
+        self.page.resize(340, 400)
+        self.page.show()
+        bar = self.page.table.verticalScrollBar()
+        for _ in range(20):
+            self.session.listen()
+            self.app.processEvents()
+        self.assertGreater(bar.maximum(), 0)
+        self.assertEqual(bar.value(), bar.maximum())
+        self.page.status.setText("Two\nlines")          # makes it smaller
+        self.app.processEvents()
+        self.session.listen()
+        self.app.processEvents()
+        self.assertEqual(bar.value(), bar.maximum())
+        bar.setValue(5)
+        self.session.listen()
+        self.app.processEvents()
+        self.assertEqual(bar.value(), 5)
+
+    def test_an_old_build(self):
+        self.answer = None, "Property '.traffic' not found"
+        self.session.listen()
+        self.assertTrue(self.session.traffic_missing)
+        self.assertIn("cannot", self.page.status.text())
+        self.assertFalse(self.page.replay_button.isEnabled())
+
+    def test_sends(self):
+        for text, fits in (("a9 85 0d e0", True), ("A9850DE0", True),
+                           ("0xa9 0x85", True), ("a9", False), ("a98", False),
+                           ("a985" + "00" * 32, True),
+                           ("a985" + "00" * 33, False), ("hello", False)):
+            self.page.input.setText(text)
+            self.assertEqual(self.page.send_button.isEnabled(), fits, text)
+        self.page.input.setText("a9 85 0d e0")
+        self.refuse = "the guest does not take messages now"
+        self.page.send()
+        self.assertEqual(self.sent, ["a9850de0"])
+        self.assertIn("does not take", self.page.status.text())
+
+    def test_file_and_replay(self):
+        self.session.listen()
+        path = self.folder / "messages.txt"
+        with mock.patch.object(subcpu.QFileDialog, "getSaveFileName",
+                               return_value=(str(path), "")):
+            self.page.save()
+        lines = path.read_text("utf-8").splitlines()
+        self.assertEqual(lines[1], "2.000 > a985 0de0 # Speed: 50 km/h")
+        read = [messages.parse_line(line) for line in lines]
+        self.assertEqual(read, list(self.session.traffic))
+        path.write_text("# mine\n1.0 > a985 0001 # Speed\n1.1 > ff28 00\n"
+                        "1.2 > 8185 01 # Shut down\n1.3 < 9504 01\n11.0 > ad96 01\n",
+                        "utf-8")
+        with mock.patch.object(subcpu.QFileDialog, "getOpenFileName",
+                               return_value=(str(path), "")):
+            self.page.toggle_replay()
+        # Neither calls nor what switches the IHU off, and with the same gaps
+        self.assertEqual(self.sent, ["a9850001"])
+        self.session.set_state(session.PAUSED)
+        self.page.replay_start -= 20
+        self.page.send_due()
+        self.assertEqual(len(self.sent), 1)
+        self.session.set_state(session.RUNNING)
+        self.page.send_due()
+        self.assertEqual(self.sent, ["a9850001", "ad9601"])
+        self.assertFalse(self.page.replay)
+        self.assertIn("Replayed 2", self.page.status.text())
+
+    def test_strange_messages(self):
+        for line in ("", "1 < a985 0", "x", "1 ? a985 00", "1 < a98 00"):
+            self.assertIsNone(messages.parse_line(line))
+        short = messages.parse_line("1 > 8585 01")
+        self.assertEqual(messages.summary(short), "Car status  01")
+        call = messages.parse_line("1 < ff01 0901240000050001000100ff")
+        self.assertEqual(messages.describe(call),
+                         "Call 01000001, part 1")
 
 
 
@@ -1374,6 +2007,21 @@ class PatchedStartTests(Folder):
         os.remove(self.new)
         with self.assertRaisesRegex(machines.SetupError, "b.txt"):
             machines.prepare(self.library, self.machine, True)
+
+    def test_application_partition_selection(self):
+        path = Path(self.machine.file("qspi"))
+        flash = bytearray(path.read_bytes())
+        flash[0x1e0000:0x1f0000] = b"\xff" * 0x10000
+        flash[0x1f0000:0x200000] = boot_area(1)
+        path.write_bytes(flash)
+        self.machine.options["application_partition"] = "3"
+        for patched in (False, True):
+            with self.subTest(patched=patched):
+                qspi = machines.prepare(
+                    self.library, self.machine, patched)["drives"][0]
+                paired = Path(qspi["path"]).read_bytes()
+                self.assertEqual(paired[0x1f0000:0x200000], boot_area(2))
+        self.assertEqual(path.read_bytes(), flash)
 
     def test_only_one_start(self):
         s = session.Session(self.library, self.machine)

@@ -24,10 +24,11 @@ RECORD_SUM = 0xf0
 RECORDS = {0xf0000: "OS", 0x170000: "SH", 0x210000: "sound",
            0x210100: "ANC"}
 
-# The boot area record: software loader, OS and applications in use (1 or 2),
-# four more words, and the inverted sum of the bytes before it. The last two
-# words of its sector are the sum of all words before them, and its inverse.
-AREA_SECTOR, AREA_SECTOR_SIZE = 0x1e0000, 0x10000
+# The boot area record is in the primary or backup sector. It holds the
+# software loader, OS and applications in use (1 or 2), four more words,
+# and the inverted sum of the bytes before it. The sector ends with the
+# sum of all words before it and its inverse.
+AREA_SECTORS, AREA_SECTOR_SIZE = (0x1e0000, 0x1f0000), 0x10000
 AREA, AREA_SIZE = 0x60, 0x1c
 APPLICATIONS = 2
 
@@ -74,28 +75,44 @@ def has_applications(emmc, index):
                for i in range(0, cluster, 32))
 
 
-def match_applications(qspi, emmc, log):
+def match_applications(qspi, emmc, log, application_partition="auto"):
     """Partitions 2 and 3 are the copies 1 and 2 of the applications"""
-    sector = bytearray(swap(qspi[AREA_SECTOR:AREA_SECTOR + AREA_SECTOR_SIZE]))
-    area = list(struct.unpack_from("<8I", sector, AREA))
-    if area[7] != ~sum(sector[AREA:AREA + AREA_SIZE]) & 0xffffffff:
+    if application_partition not in ("auto", "2", "3"):
+        raise ValueError(f"unknown application partition: {application_partition}")
+    for offset in AREA_SECTORS:
+        end = offset + AREA_SECTOR_SIZE
+        sector = bytearray(swap(qspi[offset:end]))
+        area = struct.unpack_from("<8I", sector, AREA)
+        if area[7] != ~sum(sector[AREA:AREA + AREA_SIZE]) & 0xffffffff:
+            continue
+        inverse = checksum(sector[:-8])
+        if struct.unpack_from("<2I", sector, AREA_SECTOR_SIZE - 8) == (
+                ~inverse & 0xffffffff, inverse):
+            break
+    else:
+        if application_partition != "auto":
+            raise ValueError("no valid boot area record for the application partition")
         log("no valid boot area record: the first applications are used")
         return
     used = area[APPLICATIONS]
     if used not in (1, 2):
         raise ValueError(f"applications {used} in use: not 1 or 2")
-    other = 3 - used
-    if has_applications(emmc, used) or not has_applications(emmc, other):
+    selected = used
+    if application_partition != "auto":
+        selected = int(application_partition) - 1
+    elif not has_applications(emmc, used) and has_applications(emmc, 3 - used):
+        selected = 3 - used
+    if selected == used:
         log(f"applications: partition {used + 1}  (unchanged)")
         return
-    log(f"applications: partition {used + 1} is empty -> {other + 1}")
-    struct.pack_into("<I", sector, AREA + APPLICATIONS * 4, other)
+    log(f"applications: partition {used + 1} -> {selected + 1}")
+    struct.pack_into("<I", sector, AREA + APPLICATIONS * 4, selected)
     struct.pack_into("<I", sector, AREA + AREA_SIZE,
                      ~sum(sector[AREA:AREA + AREA_SIZE]) & 0xffffffff)
-    total = sum(array.array("I", bytes(sector[:-8]))) & 0xffffffff
-    struct.pack_into("<2I", sector, AREA_SECTOR_SIZE - 8, total,
-                     ~total & 0xffffffff)
-    qspi[AREA_SECTOR:AREA_SECTOR + AREA_SECTOR_SIZE] = swap(sector)
+    inverse = checksum(sector[:-8])
+    struct.pack_into("<2I", sector, AREA_SECTOR_SIZE - 8,
+                     ~inverse & 0xffffffff, inverse)
+    qspi[offset:end] = swap(sector)
 
 
 def os_sector(qspi):
@@ -103,7 +120,7 @@ def os_sector(qspi):
     return struct.unpack_from("<I", swap(qspi[0xf0000:0xf0014]), 16)[0]
 
 
-def match(qspi, emmc, log=print, size_of_os=None):
+def match(qspi, emmc, log=print, size_of_os=None, *, application_partition="auto"):
     """Change the bytearray qspi to match the open eMMC dump. The size of the OS
     is only needed if it has another number of slots than before."""
     for offset, name in RECORDS.items():
@@ -127,7 +144,7 @@ def match(qspi, emmc, log=print, size_of_os=None):
         struct.pack_into("<2I", rec, 4, new_size, new_csum)
         struct.pack_into("<I", rec, RECORD_SUM, record_sum(rec))
         qspi[offset:offset + len(rec)] = swap(rec)
-    match_applications(qspi, emmc, log)
+    match_applications(qspi, emmc, log, application_partition)
 
 
 def main():

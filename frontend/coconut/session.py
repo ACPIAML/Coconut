@@ -13,14 +13,17 @@ import time
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
-from . import bridge, engine, images, machines
+from . import bridge, engine, images, machines, messages
 from .agent import Agent
+from .execution import Debugger
 from .rfb import Rfb
 
 OFF, STARTING, RUNNING, PAUSED, STOPPING, FAILED = range(6)
 SHUT_DOWN_SECONDS = 60      # it needs about 25
 STATE_NAMES = ["Off", "Starting", "Running", "Paused", "Stopping", "Failed"]
 LOG_LINES = 50000
+TRAFFIC_LINES = 20000
+TRAFFIC_INTERVAL = 200      # ms
 # The bootloader takes this on the debug serial port, and then says so
 FULL_START = b"FORCE\x02\x06\x77"
 # What the car tells the IHU, as QEMU has it at first
@@ -86,6 +89,7 @@ class Session(QObject):
     logged = Signal(str)
     unfinished = Signal()       # the last line of the log has changed
     note = Signal(str)
+    talked = Signal(list)       # messages with the sub-CPU
     screen_resized = Signal(int)
     screen_updated = Signal(int)
     _received = Signal(int, bytes)
@@ -136,10 +140,19 @@ class Session(QObject):
         self.debug_found = False
         self.car = dict(CAR)
         self.car_missing = False
+        self.traffic = deque(maxlen=TRAFFIC_LINES)
+        self.traffic_missing = False
+        self.listener = QTimer(self, interval=TRAFFIC_INTERVAL)
+        self.listener.timeout.connect(self.listen)
+        self.debugger = Debugger(self)
 
     @property
     def board(self):
         return self.library.boards[self.machine.board]
+
+    @property
+    def state_name(self):
+        return STATE_NAMES[self.state]
 
     @property
     def changes(self):
@@ -181,9 +194,11 @@ class Session(QObject):
         self.usb_busy = False
         self.agent.reset()
         self.log.clear()
+        self.traffic.clear()
         self.partial = ""
-        self.debug_found = self.car_missing = False
+        self.debug_found = self.car_missing = self.traffic_missing = False
         self.can_shut_down = self.shutting_down = False
+        self.debugger.reset()
         self.decoder.reset()
         self.started_at = time.monotonic()
         self.set_state(STARTING)
@@ -249,6 +264,7 @@ class Session(QObject):
 
     def finish(self, error):
         self.awake.stop()
+        self.listener.stop()
         self.full_start.stop()
         self.killer.stop()
         if self.partial:
@@ -265,6 +281,8 @@ class Session(QObject):
         self.task = ""
         self.jobs.clear()
         self.agent.reset()
+        self.qmp_ready = False
+        self.debugger.ended()
         if self.with_patches:
             for name in ("nk", "qspi-patched"):
                 try:
@@ -405,15 +423,20 @@ class Session(QObject):
         if "QMP" in message:
             self.execute("qmp_capabilities")
             self.execute("query-status", self.connected)
-        elif event in ("STOP", "RESUME"):
-            if self.state != STOPPING and not self.task:
-                self.set_state(PAUSED if event == "STOP" else RUNNING)
+        elif event == "STOP":
+            if not self.debugger.machine_stopped():
+                self.machine_paused()
+        elif event == "RESUME":
+            if not self.debugger.machine_resumed() and \
+                    self.state != STOPPING and not self.task:
+                self.set_state(RUNNING)
         elif event == "JOB_STATUS_CHANGE":
             if message["data"]["status"] == "concluded" and \
                     message["data"]["id"] in self.jobs:
                 self.execute("query-jobs", self.job_ended)
         elif event == "RESET":
             self.agent.reset()
+            self.debugger.restarted()
             self.started_at = time.monotonic()
             self.begin_full_start()
             self.changed.emit()
@@ -426,6 +449,9 @@ class Session(QObject):
     def connected(self, status, error):
         self.qmp_ready = True
         self.awake.start()
+        if self.subcpu_board:
+            self.listener.start()
+        self.debugger.connected()
         self.send_car()
         if self.snapshot and self.state != STOPPING:
             self.load_snapshot(self.snapshot)
@@ -452,7 +478,22 @@ class Session(QObject):
     def toggle_pause(self):
         if self.task:
             return
-        self.execute("cont" if self.state == PAUSED else "stop")
+        if not self.debugger.available:
+            self.execute("cont" if self.state == PAUSED else "stop")
+        elif self.state == PAUSED:
+            self.debugger.go_on()
+        else:
+            self.debugger.pause()
+
+    def machine_paused(self):
+        if self.state != STOPPING and not self.task:
+            self.set_state(PAUSED)
+
+    def save_machine(self):
+        try:
+            self.library.save(self.machine)
+        except OSError as error:
+            self.note.emit(f"Not saved: {error.strerror}")
 
     def reset(self):
         self.execute("system_reset")
@@ -547,6 +588,38 @@ class Session(QObject):
             self.note.emit("This QEMU build has no car yet. Run "
                            "scripts/build.sh and start the IHU again")
             self.changed.emit()
+
+    # The sub-CPU. QEMU keeps its messages until they are read here
+
+    @property
+    def subcpu_board(self):
+        """Its description, or None if this model has none"""
+        return self.library.boards.get(self.machine.board, {}).get("subcpu")
+
+    def listen(self):
+        self.execute("qom-get", self.heard, path=self.subcpu_board["path"],
+                     property="traffic")
+
+    def heard(self, text, error):
+        if error:
+            self.listener.stop()
+            self.traffic_missing = True
+            self.changed.emit()
+            return
+        found = []
+        for line in text.splitlines():
+            if line.startswith("lost "):
+                self.note.emit(f"{line[5:]} sub-CPU messages were lost")
+            elif message := messages.parse_line(line, 1000):
+                found.append(message)
+        if found:
+            self.traffic.extend(found)
+            self.talked.emit(found)
+
+    def send_message(self, text, reply):
+        """text is in hexadecimal. reply(_, error) is called"""
+        self.execute("qom-set", reply, path=self.car_board["path"],
+                     property="message", value=text)
 
     # Snapshots. They are in the files with the changes of all disks
 
@@ -673,6 +746,7 @@ class Session(QObject):
                 self.killer.start(4000)
                 return
             details = entry["details"]
+            self.debugger.restarted()
             self.agent.restore(details.get("agent", {}))
             self.can_shut_down = details.get("can_shut_down", False)
             self.started_at = time.monotonic() - details.get("seconds", 0)

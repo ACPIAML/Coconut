@@ -76,10 +76,11 @@ QLineEdit, QComboBox, QSpinBox { background: %(panel)s; border: 1px solid %(line
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: %(accent)s; }
 QSpinBox { padding-right: 8px; }
 QCheckBox { spacing: 8px; }
-QCheckBox::indicator { width: 14px; height: 14px; border-radius: 4px;
+QCheckBox::indicator, #values::indicator {
+    width: 14px; height: 14px; border-radius: 4px;
     border: 1px solid %(soft)s; background: %(panel)s; }
-QCheckBox::indicator:checked { background: %(accent)s;
-    border-color: %(accent)s; image: url(%(check)s); }
+QCheckBox::indicator:checked, #values::indicator:checked {
+    background: %(accent)s; border-color: %(accent)s; image: url(%(check)s); }
 QCheckBox::indicator:focus { border-color: %(text)s; }
 QCheckBox::indicator:disabled { border-color: %(line)s; }
 QCheckBox:disabled { color: %(soft)s; }
@@ -105,12 +106,15 @@ QMenu::separator { height: 1px; background: %(line)s; margin: 4px 6px; }
 #values { background: transparent; border: 1px solid %(line)s;
     border-radius: 6px; padding: 4px; outline: 0; }
 #values::item { padding: 2px 6px; }
-#values::item:selected { background: %(chosen)s; }
+#values::item:selected { background: %(chosen)s; color: %(text)s; }
+#debugger { background: %(window)s; }
+#debugger #values { border: 0; padding: 0; }
 #line { background: %(line)s; border: 0; }
+#values QHeaderView::section { background: transparent; }
 #tabs { background: transparent; }
 #tabs::tab { background: transparent; color: %(soft)s; border: 0;
-    border-bottom: 2px solid transparent; padding: 10px 8px 8px 8px;
-    margin-right: 4px; }
+    border-bottom: 2px solid transparent; padding: 10px 6px 8px 6px;
+    margin-right: 0; }
 #tabs::tab:hover { color: %(text)s; }
 #tabs::tab:selected { color: %(text)s; font-weight: 600;
     border-bottom-color: %(accent)s; }
@@ -153,6 +157,13 @@ ICONS = {
     "panel": '<path d="M4 5h16v14H4zM14 5v14M16.500 9h1M16.500 12h1"/>',
     "more": '<path d="M5.500 12h.01M12 12h.01M18.500 12h.01" '
             'stroke-width="3"/>',
+    "console": '<path d="M4 5h16v14H4zM4 14h16M7 16.500h3"/>',
+    "into": '<path d="M12 4v10M8 10.500l4 4 4-4"/>'
+            '<circle cx="12" cy="19" r="1.2" fill="currentColor"/>',
+    "over": '<path d="M4.500 13a7.500 7.500 0 0 1 14.500-1.500M19.500 6.500v5h-5"/>'
+            '<circle cx="12" cy="19" r="1.2" fill="currentColor"/>',
+    "out": '<path d="M12 15V5M8 8.500l4-4 4 4"/>'
+           '<circle cx="12" cy="19" r="1.2" fill="currentColor"/>',
     "close": '<path d="M6 6l12 12M18 6L6 18"/>',
     "save": '<path d="M12 4v11M7.500 11l4.500 4.500 4.500-4.500M5 20h14"/>',
     "left": '<path d="M15 5l-7 7 7 7"/>',

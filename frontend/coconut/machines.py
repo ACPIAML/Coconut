@@ -149,6 +149,9 @@ class Machine:
     debug_wait: bool = False
     debug_board: bool = False   # connected
     watches: list = field(default_factory=list)     # see debugger.py
+    breakpoints: list = field(default_factory=list)     # see execution.py
+    # {module in lower case: {"file": path, "names": {offset: name}}}
+    symbols: dict = field(default_factory=dict)
     # For a start with patched files only, see patched.py
     # {"name": in the image, "module": bool, "path": file, "on": bool}
     patches: list = field(default_factory=list)
@@ -254,7 +257,7 @@ def open_slot(machine, slot):
     return image
 
 
-def pair_qspi(qspi, emmc, output, size_of_os=None):
+def pair_qspi(qspi, emmc, output, size_of_os=None, *, application_partition="auto"):
     """Return a QSPI file whose records match the eMMC
 
     The bootloader refuses an eMMC from another software version than that of
@@ -264,7 +267,8 @@ def pair_qspi(qspi, emmc, output, size_of_os=None):
         qspi.seek(0)
         original = qspi.read(qspi.size)
         paired = bytearray(original)
-        match_qspi.match(paired, emmc, lambda _: None, size_of_os)
+        match_qspi.match(paired, emmc, lambda _: None, size_of_os,
+                         application_partition=application_partition)
     if paired == original:
         return None
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -370,12 +374,14 @@ def prepare(library, machine, patched=False):
         else:
             drives.append({**drive, "extents": [asdict(e)
                                                 for e in image.extents]})
+    application_partition = machine.options.get("application_partition", "auto")
     for slot in board["storage"]:
         other = slot.get("pair_with")
         if slot["id"] in opened and other in opened:
             try:
-                paired = pair_qspi(opened[slot["id"]], opened[other],
-                                   library.cache(machine))
+                paired = pair_qspi(
+                    opened[slot["id"]], opened[other], library.cache(machine),
+                    application_partition=application_partition)
             except (ValueError, OSError, images.ImageError) as error:
                 raise SetupError(f"{slot['name']} does not belong to this "
                                  f"dump: {error}") from error
@@ -421,7 +427,8 @@ def use_patches(library, machine, board, drives, opened):
     with emmc:
         changed, size, names = patch_kernel(library, machine, qspi, emmc)
     paired = pair_qspi(qspi, changed, library.cache(machine, "qspi-patched"),
-                       size)
+                       size, application_partition=machine.options.get(
+                           "application_partition", "auto"))
     for slot, new in zip(slots, (
             paired and {"path": paired, "format": "raw"},
             {"extents": [asdict(e) for e in changed.extents]})):

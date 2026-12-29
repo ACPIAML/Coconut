@@ -28,9 +28,13 @@
 | `agent.py`, `package.py` | Programs and app packages in the running IHU |
 | `wizard.py`, `guide.py`, `editor.py` | The setup of an IHU |
 | `window.py`, `screen.py`, `style.py` | The window |
-| `panel.py`, `log.py` | The side panel, and its page with the boot log. `SidePanel` describes how to add a page |
+| `panel.py`, `log.py` | The side panel, and its page with the log, which is also the console of the debugger. `SidePanel` describes how to add a page |
 | `car.py` | The page to drive the car, with its graphics |
-| `debugger.py`, `memory.py` | The page with memory and registers, and how they are read. This needs a QEMU with `--enable-hmp` |
+| `subcpu.py`, `messages.py` | The page with the messages of the sub-CPU, and what is known about them |
+| `ce.py` | Finds the programs and modules of Windows CE in memory |
+| `debugger.py`, `memory.py` | The window of the debugger, and how memory and registers are read. This needs a QEMU with `--enable-hmp` |
+| `execution.py`, `commands.py` | Breakpoints, steps and backtraces, and the commands of the console |
+| `arm.py`, `symbols.py` | ARM instructions as text, following the stack, and the names of functions |
 
 The tests need Qt, but no dumps. In PowerShell, after `Coconut.cmd` has installed
 Qt:
@@ -54,6 +58,11 @@ perl scripts/checkpatch.pl --no-tree -f hw/arm/volvo_ihu.c
 - To see accesses to hardware that is not emulated: `LOG=hw.log bash scripts/run.sh`
 - To debug with GDB, add `-s`, and `-S` to wait at the first instruction. Install
   `gdb-multiarch` and connect to `localhost:1234`.
+- `volvo_ihu_break.c` has the breakpoints of Coconut's debugger. Their text is the
+  property `breakpoints` of `/machine/execution`, one on each line: number, `x`,
+  `r`, `w` or `a` for the kind, address, size, and the physical address of a page
+  table for only one program, or 0. `hits` says why it has stopped, and writing a
+  core number to `step` lets that core do one instruction.
 - A device that remembers something needs a `VMStateDescription`, or snapshots
   lose it. OpenGL calls that change more than those used so far may need an entry
   in `hw/arm/volvo_ihu_gl_state.c.inc`.

@@ -65,6 +65,11 @@ The bootloader refuses an eMMC that does not match the records in the QSPI
 flash. If yours are from different software versions, Coconut makes a matching
 copy of the flash at each start. The dump itself is not changed.
 
+In **Options → Hardware → Application partition**, **Automatic** reads the
+primary or backup boot-area record and switches to the other eMMC application
+partition if it is the only one with applications. You can also choose
+**Partition 2 (copy 1)** or **Partition 3 (copy 2)** directly.
+
 If you only have copied folders of the hard disk, name them `HDD1` to `HDD9`, and
 Coconut can make a disk from them. Navigation needs `HDD2` with `MAP_DATA`, and
 the media player needs `HDD4` and `HDD9` to exist, but they may be empty.
@@ -89,9 +94,10 @@ everything at the end.
 | F7 | Snapshots, see [below](#snapshots) |
 | Ctrl+S | Save a screenshot |
 | Ctrl+R | Repeat the last program, see [programs.md](programs.md) |
-| Ctrl+L | Show or hide the boot log, a tab of the side panel |
+| Ctrl+L | Show or hide the log, a tab of the side panel |
 | Ctrl+K | Show or hide the car, another tab |
-| Ctrl+M | Show or hide the debugger, another tab |
+| Ctrl+U | Show or hide the messages of the sub-CPU, another tab |
+| Ctrl+M | Open or close the window of the debugger |
 | Ctrl+D | Show or hide the debug board, another tab |
 
 The mouse is the touch panel. The button below the screen is the home button;
@@ -184,18 +190,43 @@ The programs in the IHU receive these signals, but few of them show something on
 the screen. A car only tells the IHU whether there is little fuel left, not how
 much. The average consumption does not change yet, and there are no doors yet.
 
+## Sub-CPU messages
+
+The sub-CPU connects the IHU to the car, its buttons and its sounds. The
+**Sub-CPU** tab shows what it and the IHU tell each other, from power-on: → is
+to the IHU, ← is from it, and ✕ is a message that the IHU refused.
+
+- The filter takes digits and words, such as `a985` or `speed`. A minus hides
+  messages: `-b801`, the filter at first, hides one that the IHU repeats all the
+  time. Right-click a message to filter by it.
+- To send a message to the IHU, enter it in hexadecimal at the bottom, such as
+  `a9 85 0d e0` for 50 km/h. Double-click one in the list to start from that.
+  The IHU takes messages once Windows CE runs.
+- The button at the top right saves all messages as text, also those that the
+  filter hides. **Replay** sends the messages to the IHU of such a file again,
+  with the same pauses. It leaves out `ff` messages, which are numbered function
+  calls, and `81`, which switch the IHU off or reset it.
+
+The meaning of most messages is not known yet. [firmware.md](firmware.md) has
+the known ones.
+
 ## Debugger
 
-The **Debugger** tab shows the registers and the memory of the IHU four times a
-second, while it runs or is paused. It only reads. Bytes that change are marked
-for a moment.
+The debugger has a window of its own, which the **Debugger** button at the top
+opens. It shows the registers and the memory of the IHU four times a
+second, while it runs or is paused. Bytes that change are marked for a moment. Below the registers are the program that the core runs, and the
+modules that PC and LR are in.
 
-- Enter a hexadecimal address, or double-click a register to go to the address
-  in it. The mouse wheel, the arrow keys and Page Up and Page Down move on.
-- **Virtual** addresses are those that programs use. Below 80000000, they belong
-  to the program that the chosen core is running at that moment, so what is shown
-  there can jump from one program to another. **Physical** addresses always mean
-  the same place.
+- Enter a hexadecimal address or a name such as `coredll.dll + 1234`, or
+  double-click a register to go to the address in it. The mouse wheel, the arrow
+  keys and Page Up and Page Down move on.
+- Next to the address, choose whose memory to show. Each program has its own
+  below 80000000. **Virtual** follows the chosen core, so what is shown there can
+  jump from one program to another. **Physical** addresses always mean the same
+  place. "Not in use" can also mean that Windows CE has not loaded that part yet.
+- **Programs** lists all programs and their modules, with their addresses. It
+  takes some ten seconds to be complete the first time. Double-click one to go
+  to its memory.
 - Right-click a byte to follow the address stored there, to watch it, or to copy
   what is shown.
 - **Watched** addresses are saved with the IHU. Right-click one to go to it or to
@@ -205,11 +236,66 @@ for a moment.
 While the IHU runs, the registers are a rough picture: they were not all read at
 exactly the same moment. Pause it for exact ones.
 
-To set breakpoints or step, use GDB, Ghidra or IDA on the same PC: turn on **GDB
+### Breakpoints
+
+A breakpoint stops all cores of the IHU at once, and opens the window if it is
+closed. The console and the log then show the registers and a backtrace: the
+functions that led there, also from the kernel back into the program that called
+it. The buttons at the top go on or do single steps:
+
+| Key | Action |
+|---|---|
+| F6 | Pause, or go on |
+| F9 | Set or remove a breakpoint at the chosen instruction |
+| F10, F11 | Step over a call, step one instruction |
+| Shift+F11 | Run until the function returns |
+| Ctrl+L | Type a command in the console |
+
+The parts of the window can be made larger or smaller at the gaps between them:
+
+- **Call stack**: click a function to see the registers and the code there.
+- **Code**: double-click an instruction to set or remove a breakpoint.
+- **Breakpoints**: **Add…** makes one for code that runs, or for memory that is
+  written or read. It can be for one program only, have a condition such as
+  `r0 == 5`, or only write a line in the log. One for a module that is not loaded
+  yet waits for it. Breakpoints are saved with the IHU.
+
+**Pause** shows what all cores were doing.
+
+The line at the bottom of the console takes commands, for example:
+
+| Command | Action |
+|---|---|
+| `b coredll!CreateFileW in HMIManager.exe` | Stop when that program calls the function |
+| `b coredll!Sleep if r0 > 100 log` | Only write a line, if the condition is met. Numbers are hexadecimal |
+| `w 80001000 4 w` | Stop when these 4 bytes are written |
+| `g`, `s`, `n`, `o` | Go on, one instruction, over a call, out of the function |
+| `bt`, `bt all` | Backtrace of the chosen core, or of all |
+| `threads HMIManager` | Its threads, and what each waits in. `bt` and a number shows more |
+| `dd sp`, `db r0`, `du r0`, `u pc` | Memory as words, bytes, text or code |
+| `find coredll!Create*` | Functions with such a name |
+| `help` | All commands |
+
+Double-click a line with an address to go to that memory. The arrow keys bring
+back earlier commands.
+
+Names of functions come from what the modules export and from their C++ classes.
+Others are called `sub_` and their address, as in Ghidra. To add names, enter
+`symbols HMIManager.exe C:\names.csv` with a map file, a symbol table that Ghidra
+has saved as CSV, or lines with an address and a name. `name PLACE NAME` gives one
+function a name.
+
+A condition for a function that is called very often slows the IHU down, because
+all cores stop for each check. While it is stopped, its clock and its connections
+stand still, too, so programs may report that something took too long.
+
+### Other debuggers
+
+GDB, Ghidra and IDA on the same PC work as well: turn on **GDB
 server** in the options of the IHU, start it, and connect the debugger to
 `localhost`, port 1234. The IHU stands still while the debugger has stopped it.
 **Wait at power-on** keeps it at the first instruction until the debugger lets it
-go on.
+go on. Do not use its breakpoints and those of Coconut at the same time.
 
 ## Debug board
 

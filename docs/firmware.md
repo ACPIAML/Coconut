@@ -43,6 +43,58 @@ where the next one begins. Sections and files may be compressed in pages: the
 unpacked size as u24, the end of each page as u24, then LZX with a 64 KB window.
 `frontend/coconut/nk.py` reads and replaces them, `lzx.py` unpacks them.
 
+### Programs and modules in memory
+
+The kernel's data page is at ffffc800, and the word at ffffcb00 is the address of
+the first process, NK.EXE. Offsets in hexadecimal:
+
+| Process | |
+|---|---|
+| 0, 4 | Next and previous process |
+| c | Process ID |
+| 20 | Address of the name (UTF-16) |
+| 2c | Virtual address of its page table, for 0 to 7fffffff |
+| 74, 78 | Address and size of the program |
+| 160, 164 | First and last entry of its list of modules |
+
+An entry has the next and previous entry, and at 8 the address of the module. In
+the list of NK.EXE, which has all modules, the entries are the modules
+themselves. A module has its address at 14, its size at 28 and the address of its
+name at 70.
+
+Core 0 has its data at ffffc800. The others have theirs at fffd9800, fffdb800 and
+fffdd800, in the order in which they started: the number of the core is at 14.
+At 1c is the process whose memory it has in place, and at 20 the one it runs.
+At 24 is the thread it runs.
+
+A module has a list of tables at 38, each with an offset and a size: first the
+exports, and at 50 the table of functions. That has 8 bytes for each function: its
+address, then the number of instructions that build up its stack (8 bits), its
+length in instructions (22 bits), bit 30 for ARM code and bit 31 for an exception
+handler.
+
+The first thread of a process is at 10 of the process:
+
+| Thread | |
+|---|---|
+| 0, 4 | Next and previous thread |
+| 8 | Its process |
+| 14 | The process whose memory it sees |
+| 18 | The record of its last call into the kernel |
+| 28 | Thread ID |
+| 60 | PSR, then R0 to R15, while no core runs it |
+
+The records of calls are on the kernel's stack. They lead a backtrace from the
+kernel back into the program:
+
+| Record | |
+|---|---|
+| 38 | The record before it |
+| 3c, 40 | Where it returns to, and the stack pointer there |
+| 44 | 1 if the call came from a program |
+| 48 | The process that called |
+| 60 | R4 to R11 of the caller |
+
 ### Startup snapshot
 
 The main image starts at sector 10,944,512 of the eMMC, and a snapshot of the
@@ -148,8 +200,21 @@ names for them seem to be abandoned, inactive, convenience, active and driving.
 A signal does not need to be repeated: the sub-CPU reports with messages of its
 own when one is missing.
 
-To try other messages, set the property `message` of `/machine/car` in QEMU to
-the bytes in hexadecimal, for example `a9850de0`.
+The clock is set by the sub-CPU, too:
+
+| Message | Data |
+|---|---|
+| `a2 88` | Sets the clock: year from 2000, month, day, hour, minute, second, and 1 if it is valid |
+| `a2 08`, from the IHU | The clock was set. The same data |
+| `a2 89` | GPS time: the same, but the last byte is a status from 0 to 3. The clock does not follow it |
+| `a2 8b` | Global time: a counter, 4 bytes |
+
+The IHU counts on by itself. The emulator sends the local time of the PC when a
+program asks for the status of the car, and once a minute.
+
+The **Sub-CPU** tab of Coconut shows and sends messages. In QEMU, the property
+`traffic` of `/chardevs/subcpu` has those since it was last read, and `message`
+of `/machine/car` sends one, for example `a9850de0`.
 
 ## Tap sounds
 
@@ -198,11 +263,39 @@ knows these, and only acknowledges others:
 | 0x030f | CurrentInternetSource | 8 bits, 0 to 3 |
 | 0x0400 | WLANMode | Extension bit, 2 bits: 1 uses a Wi-Fi network |
 | 0x040d | WLANSTAStatus | Mode, connection, and the networks with signal and security |
+| 0x0902 | GNSSPositionData | Time, position and quality, see below. Also sent every second |
 | 0x0b01 | DownloadStatus | Extension bit, bit for a list, 2 bits of status |
 
 What the values of CurrentInternetSource and DownloadStatus mean is unknown. The
 VCM always answers 0. The recordings in
 <https://github.com/sls13n/vcm-simulator> helped to work this out.
+
+### GPS
+
+The VCM is the car's GPS receiver. `Telematics.exe` asks for GNSSPositionData
+when it starts, and gives what it gets to the IHU's other programs as GPS data.
+The clock on the screen does not come from this. The data, where `x` is an
+extension bit and numbers count from the lowest value of their range:
+
+| Bits | Contents |
+|---|---|
+| x x x 7 4 5 5 6 6 | UTC: year from 2000, month, day, hour, minute, second |
+| x 10 30 | GPS week modulo 1024, milliseconds of the week |
+| x x 32 32 16 | Longitude from -2^31 and latitude from -2^30, where 2^31 is 180 degrees. Altitude in 0.1 m from -100 m |
+| x 17 17 18 | Speeds from 0, 0 and -100000. The first is the speed over ground, in an unknown unit |
+| 16 | Heading in 0.01 degrees |
+| x 6 | Flags, probably which of the values are valid |
+| x 3 2 | Fix: 0 and 1 none, 2 2D, 3 3D, 4 not known. Two more flags |
+| x, twice x 5 5 5 5 5 5 | Numbers of satellites, 31 is unknown |
+| x 8 8 8 8 | Dilutions of precision in 0.1, 255 is unknown |
+| 7 | Number of satellites in the list that follows |
+
+The emulated VCM sends the time of the PC, and no fix unless it is given a
+position. In QEMU's monitor, or with `qom-set` over QMP:
+
+    qom-set /machine/vcm position "57.7,11.97"
+
+An empty text takes the position away again.
 
 ## What the emulator replaces
 
