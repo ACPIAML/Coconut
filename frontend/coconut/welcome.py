@@ -14,8 +14,7 @@ from .guide import Picture, words
 from .task import Task
 from .wizard import Card, Choice, Page
 
-BUILD_GUIDE = ("https://github.com/ACPIAML/Coconut/blob/main/docs/usage.md"
-               "#build-it-yourself")
+BUILD_GUIDE = "https://github.com/ACPIAML/Coconut#building"
 
 
 def find_qemu(settings):

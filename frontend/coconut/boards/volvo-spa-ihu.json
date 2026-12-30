@@ -280,10 +280,10 @@
       },
       {
         "title": "Install Coconut Dumper",
-        "text": "Download it and install it in your car, like your other apps. You then find it on the app page.",
+        "text": "Your car must already be able to run apps that are not from Volvo. Coconut can't unlock it.\n\nDownload the app and install it like your other ones. You then find it on the app page.",
         "link": {
           "name": "Download Coconut Dumper",
-          "url": ""
+          "url": "https://github.com/ACPIAML/CoconutDumper/releases"
         },
         "pictures": [
           {
@@ -294,7 +294,7 @@
       },
       {
         "title": "Start the dump",
-        "text": "Plug the USB drive into the car, open Coconut Dumper and press Dump.\n\nIf the drive is too small, press the button in the corner and leave out the hard disk. Navigation won't work without it.",
+        "text": "Plug the USB drive into the car, open Coconut Dumper and press Dump.\n\nNavigation and voice recognition need Include hard disk. Without it the dump is smaller and faster.",
         "pictures": [
           {
             "file": "dumper-start.png",
