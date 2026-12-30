@@ -3,8 +3,10 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import struct
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -14,16 +16,17 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QObject, QPointF, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
-from coconut import (agent, arm, bridge, car, ce, commands, debug, debugger,
-                     engine, execution, images, log, lzx, machines, memory,
-                     messages, nk, package, panel, patched, session, style,
-                     subcpu, symbols, window, wizard)
+from coconut import (agent, android_auto, arm, bridge, car, ce, commands,
+                     debug, debugger, dim, disk, engine, execution, images,
+                     log, lzx, machines, memory, messages, nk, package, panel,
+                     patched, session, style, subcpu, symbols, usb, welcome,
+                     window, wizard)
 from coconut.rfb import Rfb
 from coconut.screen import ScreenView
 
@@ -229,31 +232,59 @@ class MachineTests(Folder):
                          ["HDD1", "HDD3"])
 
     def test_disk_builder(self):
-        """The empty disk gets no source, and the other one does"""
+        """The blank disk gets no source, and the other one does"""
         self.app = QApplication.instance() or QApplication([])
         fake = SimpleNamespace(library=SimpleNamespace(settings={
             "engine": "wsl"}))
         for source, empty in ((None, True), (self.folder, False)):
-            builder = wizard.DiskBuilder(fake)
-            with mock.patch.object(wizard, "QProcess") as process:
-                builder.build(source, self.folder / "new.qcow2", ["HDD1"])
+            maker = disk.DiskMaker(fake.library)
+            with mock.patch.object(disk, "QProcess") as process:
+                maker.start(source, self.folder / "new.qcow2")
             arguments = process.return_value.start.call_args[0][1]
             script = next(a for a in arguments if "exec python3" in a)
             self.assertEqual("--empty" in script, empty)
-            self.assertFalse(builder.empty_button.isEnabled())
+            self.assertTrue(maker.busy)
+
+    def blank_window(self, choice="windows"):
+        self.app = QApplication.instance() or QApplication([])
+        board = machines.load_boards()[0]["volvo-spa-ihu"]
+        slot = next(s for s in board["storage"] if s["id"] == "hdd")
+        library = SimpleNamespace(settings={"engine": choice})
+        window = disk.BlankDiskWindow(library, slot["blank_disk"])
+        self.addCleanup(window.done, 0)
+        return window
+
+    def test_blank_disk_never_replaces_a_file(self):
+        window = self.blank_window()
+        dump = self.write("dump.qcow2", b"dump")
+        for path in (dump, self.folder / "no" / "new.qcow2", "new.qcow2", ""):
+            window.path.setText(str(path))
+            self.assertFalse(window.create.isEnabled(), path)
+            window.make()
+            self.assertFalse(window.maker.busy)
+        window.path.setText(str(self.folder / "new.qcow2"))
+        self.assertTrue(window.create.isEnabled())
+
+    def test_blank_disk_failure(self):
+        window = self.blank_window()
+        window.path.setText(str(self.folder / "new.qcow2"))
+        with mock.patch.object(window.maker, "start"):
+            window.make()
+        self.assertFalse(window.create.isEnabled())
+        window.maker.failed.emit("No space")
+        self.assertEqual(window.problem.text(), "No space")
+        self.assertTrue(window.create.isEnabled())
 
     @unittest.skipUnless(engine.WINDOWS, "Windows only")
     def test_disk_builder_windows(self):
         self.app = QApplication.instance() or QApplication([])
-        fake = SimpleNamespace(library=SimpleNamespace(settings={
-            "engine": "windows"}))
-        builder = wizard.DiskBuilder(fake)
-        done = []
-        builder.built.connect(done.append)
-        builder.build(None, self.folder / "new.qcow2")
-        self.assertTrue(builder.process.waitForFinished(20000))
+        window = self.blank_window()
+        window.path.setText(str(self.folder / "new.qcow2"))
+        window.make()
+        self.assertTrue(window.maker.process.waitForFinished(20000))
         self.app.processEvents()
-        self.assertEqual(done, [str(self.folder / "new.qcow2")])
+        self.assertEqual(window.result(), 1)
+        self.assertEqual(window.maker.output, str(self.folder / "new.qcow2"))
 
     def test_guides(self):
         """All pictures of the models exist, and names cannot leave the
@@ -309,6 +340,36 @@ class EngineTests(Folder):
         self.assertEqual(read(0xFFFE, 2) + read(0x10000, 4), b"across")
         self.assertEqual(read((3 << 30) - 4, 4), b"last")
 
+    def test_dummy_map(self):
+        """Every file that a database of the map names is there"""
+        import make_map
+        for market in make_map.MARKETS:
+            root = make_map.make(self.folder, market)
+            self.assertIn(b"PARAM3=PARAM3.ME\r\n",
+                          (root / "DBINFO.ME").read_bytes())
+            seen = 0
+            for path, table in ((root / "ROOT.NDS", "productDbTable"),
+                                *((p, "urBuildingBlockVersionTable")
+                                  for p in root.rglob("PRODUCT.NDS"))):
+                database = sqlite3.connect(path)
+                for uri, in database.execute(f"SELECT uri FROM {table}"):
+                    self.assertTrue((path.parent / uri).is_file(), uri)
+                    seen += 1
+                database.close()
+            self.assertEqual(seen, 1 + 2 * len(make_map.FILES))
+
+    def test_dummy_map_drawing(self):
+        """The parts of PARAM3.ME follow each other up to its end"""
+        import make_map
+        data = make_map.drawing()
+        header, *parts = struct.unpack_from(">H10I", data)
+        at = header
+        for offset, size in zip(parts[::2], parts[1::2]):
+            if size:
+                self.assertEqual(offset, at)
+                at += size
+        self.assertEqual(at * 2, len(data))
+
 
 class ChangesTests(Folder):
     """Where the IHU's writes go"""
@@ -331,6 +392,33 @@ class ChangesTests(Folder):
 
     def layers(self):
         return sorted((self.folder / "changes").glob("*/*"))
+
+    def test_disk_image_in_pieces(self):
+        """As CoconutDumper writes it: qcow2, cut to fit on FAT32"""
+        whole = self.folder / "whole"
+        bridge.make_layer(str(whole), 1 << 30)
+        data = whole.read_bytes()
+        half = len(data) // 2
+        first = self.write("DISK.qcow2.000", data[:half])
+        second = self.write("DISK.qcow2.001", data[half:])
+        info = images.identify(first)
+        self.assertEqual((info.kind, info.size, info.problem),
+                         ("hdd", 1 << 30, ""))
+        b = bridge.Bridge({"changes": "a"}, str(self.folder))
+        b.tell = lambda note: self.notes.append(note)
+        option = b.drive_option({
+            "name": "hdd", "interface": "ide", "path": first,
+            "format": "qcow2", "extents": [
+                {"path": p, "offset": 0, "bytes": half}
+                for p in (first, second)]})
+        self.assertIn("backing.driver=qcow2,backing.file.driver=vmdk,"
+                      "backing.file.file.driver=file", option)
+        layer, = self.layers()
+        self.assertEqual(
+            struct.unpack_from(">Q", layer.read_bytes(), 24)[0], 1 << 30)
+        os.remove(second)
+        Path(first).write_bytes(data[:1 << 16])
+        self.assertIn("Incomplete", images.identify(first).problem)
 
     def test_kept(self):
         first = self.option(changes="a")
@@ -417,6 +505,15 @@ class RfbTests(unittest.TestCase):
         rfb.feed(struct.pack(">BxHHHHHi", 0, 1, 0, 0, 8, 2, -223))
         self.assertEqual((rfb.width, rfb.height, len(rfb.pixels)), (8, 2, 64))
         self.assertEqual(sent[-1][:2], b"\3\0")
+
+        rfb.watch(False)
+        sent.clear()
+        rfb.stay_awake(1e9)
+        rfb.feed(struct.pack(">BxHHHHHi", 0, 1, 0, 0, 1, 1, 0) + bytes(4))
+        self.assertEqual(sent, [])
+        rfb.watch(True)
+        rfb.watch(True)
+        self.assertEqual([m[:2] for m in sent], [b"\3\1"])
 
 
 MANIFEST = """[Common]
@@ -520,6 +617,45 @@ class AgentTest(Folder):
             "[a.exe] Crashed: access violation at address 0x00000004, in the "
             "instruction at 0x00011028 (a.exe+0x1028)", "[a.exe] Crashed"])
         self.assertEqual(self.agent.programs, {})
+
+    def test_android_auto(self):
+        board = {"memory": "M", "lock": "L", "configuration": 8, "byte": 2,
+                 "on": [3, 4]}
+        machine = machines.Machine("a", "A", "b", android_auto=True)
+        library = mock.Mock(boards={"b": {"android_auto": board}})
+        session = QObject()
+        session.machine, session.library = machine, library
+        session.agent, session.add_line = self.agent, self.lines.append
+        option = android_auto.AndroidAuto(session)
+        where = agent.text("M") + agent.text("L")
+
+        def step(value, code=0):
+            option.look()
+            return self.answer(code, bytes([1, 0, value]))
+        option.begin()
+        self.assertEqual(step(2, 2), (agent.SHARED, where + agent.u32(8, 3)))
+        step(2)
+        self.assertEqual(self.answer(0, b"\2"),
+                         (agent.SHARED, where + agent.u32(10, 1) + b"\4"))
+        self.assertEqual(machine.car_android_auto, 2)
+        library.save.assert_called_once_with(machine)
+        # The value of the car is put back, also after a restart
+        step(4)
+        self.assertEqual(self.sent[-1][-4:], agent.u32(3))
+        machine.android_auto = False
+        option.begin()
+        step(4)
+        self.assertEqual(self.answer(0, b"\4")[1][-1:], b"\2")
+        self.assertEqual(self.lines, ["[Coconut] Android Auto is on",
+                                      "[Coconut] Android Auto is off, as in "
+                                      "the car"])
+        for _ in range(android_auto.STEADY):
+            step(2)
+        self.assertFalse(option.timer.isActive())
+        # Nothing is asked of an IHU that never had it on
+        machine.car_android_auto = 0
+        option.begin()
+        self.assertFalse(option.timer.isActive())
 
     def test_first_app_is_installed_again(self):
         """The home screen does not show the first app since power on"""
@@ -626,6 +762,75 @@ class UsbTests(Folder):
         self.sent[-1][1](None, "no")
         self.assertIn("drive_del", self.sent[-1][2]["command-line"])
         self.assertIsNotNone(self.plug(stick))
+
+    LIST = ("  Bus 1, Addr 3, Port 4.2, Speed 480 Mb/s\r\n"
+            "    Class 00: USB device 1234:5678, Phone\r\n"
+            "  Bus 2, Addr 1, Port -, Speed 12 Mb/s\r\n"
+            "    Class 00: USB device 0001:0002\r\n"
+            "  Bus 2, Addr 5, Port 1, Speed 12 Mb/s\r\n"
+            "    Class ff: USB device abcd:0002\r\n")
+    USBDK_LIST = ("  Bus 3, Addr 2, Port 6, Speed 480 Mb/s, UsbDk\r\n"
+                  "    Class 00: USB device 1234:5678\r\n"
+                  "  Bus 3, Addr 4, Port 7, Speed 12 Mb/s, UsbDk\r\n"
+                  "    Class ff: USB device abcd:0002\r\n")
+
+    def devices(self, native=False, usbdk=False):
+        found = []
+        known = {(0x1234, 0x5678): ("Pixel", "usbccgp"),
+                 (0xabcd, 2): ("", "WinUSB")}
+        with mock.patch.object(session.engine, "native",
+                               return_value=native), \
+                mock.patch.object(usb, "windows_devices",
+                                  return_value=known):
+            self.session.list_usb(found.extend)
+            self.sent[-1][1](self.LIST + (self.USBDK_LIST if usbdk else ""),
+                             None)
+        return found
+
+    def test_devices_of_the_computer(self):
+        phone, other = self.devices()       # with QEMU in WSL
+        self.assertEqual((phone.title, phone.bus, phone.port),
+                         ("Phone", 1, "4.2"))
+        self.assertEqual(other.title, "USB device abcd:0002")
+        self.assertFalse(phone.needs_usbdk or other.needs_usbdk)
+        phone, other = self.devices(native=True)
+        self.assertEqual(phone.title, "Pixel")
+        self.assertTrue(phone.needs_usbdk)
+        self.assertFalse(other.needs_usbdk)
+        other, phone = self.devices(native=True, usbdk=True)
+        self.assertFalse(phone.needs_usbdk)
+        self.assertEqual((phone.usbdk, phone.bus, phone.port), (True, 3, "6"))
+        # What has the WinUSB driver is used without UsbDk
+        self.assertEqual((other.usbdk, other.bus, other.port), (False, 2, "1"))
+
+    def test_plug_in_a_device(self):
+        phone, _ = self.devices()
+        self.session.insert_usb_device(phone)
+        command, reply, arguments = self.sent[-1]
+        self.assertEqual((command, arguments["driver"], arguments["hostbus"],
+                          arguments["hostport"], arguments["port"]),
+                         ("device_add", "usb-host", 1, "4.2", "1"))
+        self.session.insert_usb_device(phone)
+        self.assertIn("only one USB port", self.notes[-1])
+        reply({}, None)
+        self.sent[-1][1](True, None)
+        self.assertEqual(self.session.usb, {arguments["id"]: "Phone"})
+
+    def test_way_to_a_device_on_windows(self):
+        other, _ = self.devices(native=True, usbdk=True)
+        with mock.patch.object(session.engine, "native", return_value=True):
+            self.session.insert_usb_device(other)
+        self.assertIs(self.sent[-1][2]["usbdk"], False)
+
+    def test_device_that_does_not_open(self):
+        phone, _ = self.devices()
+        self.session.insert_usb_device(phone)
+        name = self.sent[-1][2]["id"]
+        self.sent[-1][1]({}, None)
+        self.sent[-1][1](False, None)
+        self.assertEqual(self.sent[-1][0], "device_del")
+        self.assertEqual(self.sent[-1][2], {"id": name})
+        self.assertFalse(self.session.usb or self.session.usb_busy)
 
 
 class ShutdownTests(Folder):
@@ -751,6 +956,87 @@ class FullStartTests(Folder):
         self.session.machine.full_start = False
         self.session.connected({"running": True}, None)
         self.assertFalse(self.session.full_start.isActive())
+
+
+class WelcomeTests(Folder):
+    """The first start"""
+
+    def setUp(self):
+        super().setUp()
+        self.app = QApplication.instance() or QApplication([])
+        self.addCleanup(self.app.setStyleSheet, self.app.styleSheet())
+        self.addCleanup(self.app.setPalette, self.app.palette())
+        self.addCleanup(style.choose, "system")
+        patch = mock.patch.object(welcome, "find_qemu", lambda _: [
+            ("Windows", {"engine": "windows"}),
+            ("WSL (Test)", {"engine": "wsl", "wsl": "Test"})])
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.library = machines.Library()
+        self.main = window.Window(self.library)
+        self.addCleanup(self.main.close)
+
+    def dialog(self):
+        dialog = welcome.Welcome(self.library, self.main.change_appearance)
+        self.addCleanup(dialog.deleteLater)
+        return dialog
+
+    def test_settings(self):
+        dialog = self.dialog()
+        self.assertTrue(dialog.foot.isHidden())
+        dialog.hello.start.click()
+        page = dialog.settings
+        end = time.monotonic() + 5
+        while page.task and time.monotonic() < end:
+            self.app.processEvents()
+        self.assertEqual(page.qemu.count(), 2)
+        page.qemu.setCurrentIndex(1)
+        with mock.patch.object(engine, "native", lambda s: True):
+            page.store()
+        self.assertEqual((self.library.settings["engine"],
+                          self.library.settings["wsl"]), ("wsl", "Test"))
+        page.appearance.setCurrentIndex(page.appearance.findData("dark"))
+        self.assertEqual(style.chosen, "dark")
+        self.assertTrue(self.main.appearances["dark"].isChecked())
+        page.show_found([], "")
+        self.assertFalse(page.buttons.isHidden())
+
+    def test_tutorial(self):
+        dialog = self.dialog()
+        dialog.go(2)
+        for _ in dialog.steps:
+            dialog.next.click()
+            step = dialog.stack.currentWidget()
+            self.assertIn(step, dialog.steps)
+        self.assertIs(step, dialog.steps[-1])
+        with mock.patch.object(welcome.QFileDialog, "getExistingDirectory",
+                               lambda *_: str(self.folder)):
+            dialog.next.click()
+        self.assertEqual((dialog.result(), dialog.folder),
+                         (1, str(self.folder)))
+
+    def test_with_dumps(self):
+        dialog = self.dialog()
+        dialog.go(2)
+        dialog.question.ready.click()
+        dialog.next.click()
+        self.assertEqual((dialog.result(), dialog.folder), (1, ""))
+
+    def test_pictures_exist(self):
+        for board in self.library.boards.values():
+            for step in board["guide"]["dump"]:
+                for picture in step.get("pictures", []):
+                    self.assertTrue(machines.picture_path(picture["file"]),
+                                    picture["file"])
+
+    def test_only_once(self):
+        shown = []
+        with mock.patch.object(welcome.Welcome, "exec",
+                               lambda _: shown.append(1) or 0):
+            self.main.welcome()
+            self.main.welcome()
+        self.assertEqual(len(shown), 1)
+        self.assertTrue(machines.Library().settings["welcomed"])
 
 
 class AppearanceTests(Folder):
@@ -1663,6 +1949,112 @@ class ExecutionTests(WindowsTests):
         self.assertEqual(bar.value(), 3)
         console.forget(self.session)
         self.assertEqual(console.commands, {})
+
+
+class DriverDisplayTests(Folder):
+    SOUND = bytes.fromhex("0305") + b"".join(
+        bytes([i, kind, 0, 1, 0]) + struct.pack(">I", len(data)) + data
+        for i, kind, data in ((1, 1, b"FM\xc3\xa9 radio\0"), (2, 1, b""),
+                              (3, 0, b"picture"), (4, 1, b"---\0"),
+                              (5, 1, b"87.0  MHz\0")))
+
+    def test_texts(self):
+        self.assertEqual(dim.texts(self.SOUND, 2), ["FM\u00e9 radio",
+                                                    "87.0 MHz"])
+        for end in range(len(self.SOUND)):      # Any part is fine
+            dim.texts(self.SOUND[:end], 2)
+        self.assertEqual(dim.texts(b"\0\0\4" + b"\1\1\0\1\0\0\0\0\3A\nB",
+                                   3), ["A B"])
+
+    def test_window(self):
+        self.app = QApplication.instance() or QApplication([])
+        s = session.Session(machines.Library(), machines.Machine(
+            "x", "X", "volvo-spa-ihu", {}))
+        asked = []
+
+        def execute(command, reply=None, **arguments):
+            if arguments.get("path") == "/machine/dim":
+                asked.append(arguments["property"])
+                reply(self.SOUND.hex() if arguments["property"] == "sound"
+                      else "", None)
+        s.execute = execute
+        s.send = lambda *_: None
+        parent = QWidget()
+        window = dim.DriverDisplay(parent)
+        self.addCleanup(parent.deleteLater)
+        window.show_session(s)
+        index = window.number(s)
+        self.assertEqual(index, len(s.board["screens"]) - 1)
+
+        s.set_state(session.RUNNING)
+        s.screens = [s.make_screen(i) for i in range(index + 1)]
+        self.assertEqual([r.watched for r in s.screens], [True, False])
+        self.assertFalse(window.timer.isActive())
+        window.show()
+        self.assertTrue(s.screens[index].watched)
+        self.assertTrue(s.make_screen(index).watched)   # after a new start
+        window.ask()
+        self.assertEqual(asked, ["sound", "navigation"])
+        self.assertEqual(window.lines["Media"].text(), "FM\u00e9 radio \u00b7 "
+                                                       "87.0 MHz")
+        screen = s.screens[index]
+        screen.resize(640, 480)
+        screen.ready = True
+        s.screen_updated.emit(index)
+        self.assertTrue(window.picture.image.isNull())      # All black
+        screen.pixels[0] = 1
+        s.screen_updated.emit(index)
+        self.assertEqual(window.picture.image.width(), 640)
+        self.assertFalse(window.grab().isNull())
+
+        s.set_state(session.OFF)
+        self.assertTrue(window.picture.image.isNull())
+        self.assertEqual(window.lines["Media"].text(), "")
+        window.close()
+        self.assertFalse(screen.watched)
+        self.assertFalse(window.timer.isActive())
+        window.show()
+        window.show_session(None)
+        self.assertFalse(screen.watched)
+
+
+class CaptureTests(Folder):
+    """Recording internet traffic"""
+
+    def test_record(self):
+        self.app = QApplication.instance() or QApplication([])
+        s = session.Session(machines.Library(), machines.Machine(
+            "x", "X", "volvo-spa-ihu", {}))
+        self.assertFalse(s.internet)
+        s.machine.options["internet"] = "on"
+        self.assertTrue(s.internet)
+        sent, notes = [], []
+        s.note.connect(notes.append)
+        s.execute = lambda command, reply=None, **a: sent.append(
+            (command, a, reply))
+        s.control = lambda id, path: s.replies.pop(id)(
+            {"id": id, "path": "there " + path})
+        first, second = (str(self.folder / n) for n in ("a.pcap", "b.pcap"))
+        s.record(first)                     # waits for the start
+        self.assertEqual(sent, [])
+        s.connected({"running": True}, None)
+        command, arguments, reply = next(
+            e for e in sent if e[0] == "object-add")
+        self.assertEqual((arguments["netdev"], arguments["file"]),
+                         ("net", "there " + first))
+        s.record("")
+        self.assertEqual(sent[-1][:2],
+                         ("object-del", {"id": arguments["id"]}))
+        self.assertIn("Saved a.pcap", notes)
+        s.record(second)
+        sent[-1][2](None, "no such folder")
+        self.assertEqual(s.capture, "")
+        self.assertIn("no such folder", notes[-1])
+        s.record(str(self.folder / "missing" / "c.pcap"))
+        self.assertEqual(s.capture, "")
+        s.awake.stop()
+        s.listener.stop()
+        s.full_start.stop()
 
 
 class SubCpuTests(Folder):

@@ -17,7 +17,7 @@ cd "$build"
 if [ ! -f build.ninja ]; then
     "$root/qemu/configure" \
         --target-list=arm-softmmu \
-        --enable-sdl --enable-slirp --enable-pa --enable-vnc \
+        --enable-sdl --enable-slirp --enable-pa --enable-vnc --enable-libusb \
         --disable-docs --disable-tools --disable-guest-agent
 fi
 ninja -j "$jobs" qemu-system-arm

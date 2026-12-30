@@ -11,6 +11,15 @@
         "name": "Home",
         "key": "home"
       }
+    },
+    {
+      "name": "Driver display",
+      "width": 640,
+      "height": 480,
+      "device": "display",
+      "head": 1,
+      "needs": "volvo-ihu-dim",
+      "messages": "/machine/dim"
     }
   ],
   "storage": [
@@ -140,14 +149,31 @@
           "The media player needs HDD4 and HDD9, even if empty"
         ]
       },
-      "builder": "hdd-folders"
+      "builder": "hdd-folders",
+      "blank_disk": {
+        "works": ["Home screen", "List of apps", "Radio", "Navigation, without roads"],
+        "missing": ["Roads, search and routes", "Voice recognition", "Owner's manual"],
+        "untested": ["Media player", "Browser", "Other apps"]
+      }
     }
   ],
   "agent": true,
+  "android_auto": {
+    "memory": "APS_SharedMemMemory",
+    "lock": "APS_SharedMemSyncObj",
+    "configuration": 2808,
+    "byte": 255,
+    "on": [3, 4]
+  },
   "shutdown": "Shutdown Seq Guard End",
   "usb": {
     "bus": "usb-bus.0",
     "port": "1"
+  },
+  "internet": {
+    "option": "internet",
+    "off": "off",
+    "netdev": "net"
   },
   "car": {
     "path": "/machine/car"
@@ -245,32 +271,56 @@
       {
         "file": "unit.svg",
         "caption": "How the parts are connected."
-      },
-      {
-        "file": "dump-route.svg",
-        "caption": "From the car to this PC. Nothing is written to the unit."
       }
     ],
-    "get": [
-      {
-        "title": "Run your own program on the unit",
-        "text": "Its menus cannot copy the storage, so you need a way to start a Windows CE program."
-      },
-      {
-        "title": "Use a dump program that only reads",
-        "text": "Coconut does not include one. The dumping guide describes how to build it."
-      },
+    "dump": [
       {
         "title": "Prepare a USB drive",
-        "text": "16 GB is enough for the flash and eMMC. Check the size of the hard disk on the unit, as it is not known. FAT32 needs files split below 4 GB, named .000, .001 and so on."
+        "text": "A 64 GB drive should do. Coconut Dumper shows how much space it needs before it starts.\n\nFormat the drive as FAT32. Windows only does that for up to 32 GB, so use a program such as Rufus for a larger one."
       },
       {
-        "title": "Read everything in one session",
-        "text": "The flash and eMMC must match, so do not update the software in between. Reading can take hours: park the car and connect a battery charger."
+        "title": "Install Coconut Dumper",
+        "text": "Download it and install it in your car, like your other apps. You then find it on the app page.",
+        "link": {
+          "name": "Download Coconut Dumper",
+          "url": ""
+        },
+        "pictures": [
+          {
+            "file": "dumper-app.png",
+            "caption": "The app page with Coconut Dumper"
+          }
+        ]
       },
       {
-        "title": "Copy the files into one folder on this PC",
-        "text": "Then choose “Search a folder”. File names do not matter."
+        "title": "Start the dump",
+        "text": "Plug the USB drive into the car, open Coconut Dumper and press Dump.\n\nIf the drive is too small, press the button in the corner and leave out the hard disk. Navigation won't work without it.",
+        "pictures": [
+          {
+            "file": "dumper-start.png",
+            "caption": "Coconut Dumper with a large Dump button"
+          }
+        ]
+      },
+      {
+        "title": "Wait until it is done",
+        "text": "This can take hours. Make sure the car stays on, and connect a battery charger if you can.\n\nIf the dump was interrupted, open the app again and press Resume.",
+        "pictures": [
+          {
+            "file": "dumper-progress.png",
+            "caption": "Coconut Dumper at work"
+          }
+        ]
+      },
+      {
+        "title": "Copy the dump to this PC",
+        "text": "Plug the USB drive into this PC and copy the Coconut folder to your hard drive. Then choose that folder here.",
+        "pictures": [
+          {
+            "file": "dumper-done.png",
+            "caption": "Coconut Dumper when it is done"
+          }
+        ]
       }
     ]
   }

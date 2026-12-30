@@ -13,8 +13,9 @@ import time
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
-from . import bridge, engine, images, machines, messages
+from . import bridge, engine, images, machines, messages, usb
 from .agent import Agent
+from .android_auto import AndroidAuto
 from .execution import Debugger
 from .rfb import Rfb
 
@@ -80,6 +81,7 @@ def discard_changes(library, machine):
     if engine.native(library.settings):
         # Else those in WSL would come back, see engine.bring_changes()
         Path(bridge.changes_folder(name)).mkdir(parents=True, exist_ok=True)
+CAPTURE = "coconut-capture"         # the name in QEMU
 
 
 class Session(QObject):
@@ -102,6 +104,7 @@ class Session(QObject):
         self.started_at = 0
         self.process = None
         self.screens = []
+        self.watched = set()        # those of the hidden screens to show
         self.log = deque(maxlen=LOG_LINES)
         self.partial = ""
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -125,6 +128,8 @@ class Session(QObject):
         self.agent.note.connect(self.note)
         self.agent.printed.connect(self.add_line)
         self.agent.changed.connect(self.changed)
+        self.android_auto = AndroidAuto(self)
+        self.agent.started.connect(self.android_auto.begin)
         self._received.connect(self.receive)
         self._finished.connect(self.finish)
         self.awake = QTimer(self, interval=16,
@@ -144,6 +149,7 @@ class Session(QObject):
         self.traffic_missing = False
         self.listener = QTimer(self, interval=TRAFFIC_INTERVAL)
         self.listener.timeout.connect(self.listen)
+        self.capture = ""       # file for the internet traffic
         self.debugger = Debugger(self)
 
     @property
@@ -281,6 +287,9 @@ class Session(QObject):
         self.task = ""
         self.jobs.clear()
         self.agent.reset()
+        if self.capture and self.qmp_ready:
+            self.note.emit(f"Saved {os.path.basename(self.capture)}")
+            self.capture = ""
         self.qmp_ready = False
         self.debugger.ended()
         if self.with_patches:
@@ -452,6 +461,8 @@ class Session(QObject):
         if self.subcpu_board:
             self.listener.start()
         self.debugger.connected()
+        if self.capture:
+            self.begin_capture()
         self.send_car()
         if self.snapshot and self.state != STOPPING:
             self.load_snapshot(self.snapshot)
@@ -621,6 +632,56 @@ class Session(QObject):
         self.execute("qom-set", reply, path=self.car_board["path"],
                      property="message", value=text)
 
+    # Internet traffic, as a file for Wireshark
+
+    @property
+    def internet(self):
+        """Whether this IHU has a way to the internet, or None if the model
+        never has"""
+        board = self.board.get("internet")
+        if not board:
+            return None
+        option = next(o for o in self.board["options"]
+                      if o["id"] == board["option"])
+        return self.machine.options.get(
+            option["id"], option.get("default")) != board["off"]
+
+    def record(self, path):
+        """Now, or from the next start on. An empty path ends it"""
+        if self.capture and self.qmp_ready:
+            self.execute("object-del", id=CAPTURE)
+        old, self.capture = self.capture, path
+        if path and self.qmp_ready:
+            self.begin_capture()
+        elif old and not path and self.active:
+            self.note.emit(f"Saved {os.path.basename(old)}")
+        self.changed.emit()
+
+    def begin_capture(self):
+        def add(message):
+            if "error" in message:
+                added(None, message["error"])
+            elif self.capture:
+                self.execute("object-add", added, **{
+                    "qom-type": "filter-dump", "id": CAPTURE,
+                    "netdev": self.board["internet"]["netdev"],
+                    "file": message["path"]})
+
+        def added(_, error):
+            if error:
+                self.capture = ""
+                self.note.emit(f"The traffic is not recorded: {error}")
+                self.changed.emit()
+
+        try:
+            open(self.capture, "wb").close()    # The bridge wants it to exist
+        except OSError as error:
+            added(None, error.strerror)
+            return
+        name = next(self.ids)
+        self.replies[name] = add
+        self.control(id=name, path=self.capture)
+
     # Snapshots. They are in the files with the changes of all disks
 
     def snapshot_obstacle(self):
@@ -634,7 +695,7 @@ class Session(QObject):
         if self.state not in (RUNNING, PAUSED):
             return "Wait until it has started or stopped"
         if self.usb or self.usb_busy:
-            return "Unplug the USB stick first"
+            return "Unplug the USB device first"
         if self.agent.busy:
             return f"Still busy: {self.agent.busy}"
         return ""
@@ -748,6 +809,7 @@ class Session(QObject):
             details = entry["details"]
             self.debugger.restarted()
             self.agent.restore(details.get("agent", {}))
+            self.android_auto.begin()
             self.can_shut_down = details.get("can_shut_down", False)
             self.started_at = time.monotonic() - details.get("seconds", 0)
             self.add_line(f"[Coconut] Snapshot “{entry['name']}” is loaded")
@@ -756,7 +818,7 @@ class Session(QObject):
         self.begin("Loading a snapshot", "snapshot-load", entry["name"],
                    loaded)
 
-    # USB sticks
+    # USB
 
     def is_dump(self, path, info):
         """Dumps must stay as they are, also when chosen by mistake"""
@@ -776,7 +838,7 @@ class Session(QObject):
         """Plug in a disk image, which the IHU can write to"""
         if self.usb or self.usb_busy:
             self.note.emit("There is only one USB port. Unplug the other "
-                           "stick first")
+                           "device first")
             return
         try:
             info = images.identify(path)
@@ -832,15 +894,72 @@ class Session(QObject):
         self.replies[name] = add
         self.control(id=name, path=path)
 
+    def list_usb(self, reply):
+        """reply(devices of this computer) is called"""
+        def listed(text, _):
+            devices = usb.parse((text or "").replace("\r", ""))
+            if engine.native(self.library.settings):
+                devices = usb.on_windows(devices)
+            reply(devices)
+
+        self.monitor("info usbhost", listed)
+
+    def insert_usb_device(self, device):
+        """Hand over a device of this computer"""
+        if self.usb or self.usb_busy:
+            self.note.emit("There is only one USB port. Unplug the other "
+                           "device first")
+            return
+        name = f"usb{next(self.ids)}"
+
+        def plugged(_, error):
+            if error:
+                failed(error)
+                return
+            # It is accepted even if it could not be opened
+            self.execute("qom-get", checked, property="attached",
+                         path=f"/machine/peripheral/{name}")
+
+        def checked(attached, error):
+            if not attached:
+                self.execute("device_del", id=name)
+                failed(error or "another program is using it")
+                return
+            self.usb_busy = False
+            self.usb[name] = device.title
+            self.note.emit(f"{device.title} is plugged in")
+            self.changed.emit()
+
+        def failed(problem):
+            self.usb_busy = False
+            self.note.emit(f"{device.title} was not plugged in: {problem}")
+
+        self.usb_busy = True
+        way = {"usbdk": device.usbdk} \
+            if engine.native(self.library.settings) else {}
+        # By port, because phones become another device to connect to a car
+        self.execute("device_add", plugged, driver="usb-host", id=name,
+                     hostbus=device.bus, hostport=device.port, **way,
+                     **self.board["usb"])
+
     def eject_usb(self, stick):
         self.execute("device_del", id=stick)
 
     # Screens
 
     def make_screen(self, index):
-        return Rfb(lambda data: self.send(bridge.SCREEN + index, data),
-                   lambda *_: self.screen_resized.emit(index),
-                   lambda: self.screen_updated.emit(index))
+        screen = Rfb(lambda data: self.send(bridge.SCREEN + index, data),
+                     lambda *_: self.screen_resized.emit(index),
+                     lambda: self.screen_updated.emit(index))
+        screen.watched = index in self.watched or \
+            not self.board["screens"][index].get("messages")
+        return screen
+
+    def watch(self, index, wanted):
+        """A screen with its own window needs a picture only while it is open"""
+        (self.watched.add if wanted else self.watched.discard)(index)
+        if index < len(self.screens):
+            self.screens[index].watch(wanted)
 
     def keep_awake(self):
         now = time.monotonic()

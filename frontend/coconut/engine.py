@@ -27,6 +27,14 @@ def build_folder(settings):
     return settings.get("build") or "~/.cache/coconut/build"
 
 
+def wsl_command(settings, *command):
+    """A command where QEMU runs if it is not a Windows program"""
+    if not WINDOWS:
+        return list(command)
+    name = settings.get("wsl")
+    return ["wsl.exe", *(["-d", name] if name else []), "--exec", *command]
+
+
 def bring_changes(settings, name):
     """Copy what an IHU saved while QEMU ran in WSL, at its first start here.
     The files there stay. Raises OSError"""

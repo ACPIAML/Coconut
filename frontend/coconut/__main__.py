@@ -25,6 +25,7 @@ def main():
     if INSTALLED:
         FIRMWARE.mkdir(exist_ok=True)
     window = Window(library)
+    window.welcome()
     window.show()
     if library.problems:
         QTimer.singleShot(0, lambda: QMessageBox.warning(

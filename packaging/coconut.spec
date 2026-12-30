@@ -13,7 +13,7 @@ analysis = Analysis(
     [str(ROOT / "packaging/start.py")],
     pathex=[str(ROOT / "frontend"), str(ROOT / "tools")],
     datas=[(str(source), target) for source, target in data],
-    hiddenimports=["match_qspi", "make_hdd"],
+    hiddenimports=["match_qspi", "make_hdd", "make_map"],
     excludes=["tkinter", "PySide6.QtNetwork"],
 )
 # Drawing without a graphics driver, which widgets do not need

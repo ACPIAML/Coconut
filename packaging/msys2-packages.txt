@@ -7,6 +7,7 @@ mingw-w64-ucrt-x86_64-dtc
 mingw-w64-ucrt-x86_64-gcc
 mingw-w64-ucrt-x86_64-glib2
 mingw-w64-ucrt-x86_64-libslirp
+mingw-w64-ucrt-x86_64-libusb
 mingw-w64-ucrt-x86_64-angleproject
 mingw-w64-ucrt-x86_64-ninja
 mingw-w64-ucrt-x86_64-pixman

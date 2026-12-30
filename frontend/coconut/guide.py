@@ -4,7 +4,8 @@ from pathlib import Path
 from string import Template
 
 from PySide6.QtCore import QByteArray, QRectF, QSize, Qt
-from PySide6.QtGui import QGuiApplication, QPainter, QPixmap
+from PySide6.QtGui import (QColor, QGuiApplication, QPainter, QPainterPath,
+                           QPen, QPixmap)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QGridLayout, QLabel,
                                QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
@@ -30,8 +31,9 @@ class Picture(QWidget):
     """An SVG drawing in the window's colours, or a photo"""
     WIDEST = 640
 
-    def __init__(self, path, highlight="", description=""):
+    def __init__(self, path, highlight="", description="", widest=WIDEST):
         super().__init__()
+        self.widest = widest
         self.renderer = self.pixmap = None
         self.setAccessibleName(description)
         if Path(path).suffix.lower() == ".svg":
@@ -46,18 +48,18 @@ class Picture(QWidget):
                              QSizePolicy.Policy.Fixed)
         policy.setHeightForWidth(True)
         self.setSizePolicy(policy)
-        self.setMaximumWidth(self.WIDEST)
+        self.setMaximumWidth(widest)
 
     @property
     def usable(self):
         return not self.natural.isEmpty()
 
     def heightForWidth(self, width):
-        width = min(width, self.WIDEST)
+        width = min(width, self.widest)
         return round(width * self.natural.height() / self.natural.width())
 
     def sizeHint(self):
-        return QSize(self.WIDEST, self.heightForWidth(self.WIDEST))
+        return QSize(self.widest, self.heightForWidth(self.widest))
 
     def paintEvent(self, _):
         painter = QPainter(self)
@@ -69,7 +71,14 @@ class Picture(QWidget):
         if self.renderer:
             self.renderer.render(painter, area)
         else:
+            # With an edge, as a picture of a screen looks like a part of ours
+            edge = QPainterPath()
+            edge.addRoundedRect(area.adjusted(1, 1, -1, -1), 8, 8)
+            painter.setClipPath(edge)
             painter.drawPixmap(area, self.pixmap, QRectF(self.pixmap.rect()))
+            painter.setClipping(False)
+            painter.setPen(QPen(QColor(style.colours()["soft"]), 1.5))
+            painter.drawPath(edge)
 
 
 def words(text, name=""):

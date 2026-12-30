@@ -2,10 +2,12 @@
 
 Dumps are only ever read.
 """
+from array import array
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
 import struct
+import sys
 
 SECTOR = 512
 QSPI_SIZE = 0x400000
@@ -227,6 +229,31 @@ def identify_partition(image, names):
     return info
 
 
+def qcow2_end(image):
+    """Where its last data starts, apart from compressed data"""
+    image.seek(0)
+    header = image.read(48)
+    bits, = struct.unpack_from(">I", header, 20)
+    count, = struct.unpack_from(">I", header, 36)
+    first, = struct.unpack_from(">Q", header, 40)
+    if not 9 <= bits <= 21:
+        raise ImageError("Not a usable disk image")
+
+    def table(offset, entries):
+        image.seek(offset)
+        values = array("Q", image.read(entries * 8))
+        if sys.byteorder == "little":
+            values.byteswap()
+        # The other bits are flags
+        return [v & 0x00fffffffffffe00 for v in values if not v >> 62 & 1]
+
+    last = first
+    for offset in table(first, count):
+        if offset:
+            last = max(last, offset, *table(offset, (1 << bits) // 8))
+    return last
+
+
 def identify(path):
     """Return an Info, or None if the file is nothing we know"""
     try:
@@ -238,6 +265,11 @@ def identify(path):
                 if size == EIGHT_PARTITIONS:
                     info.problem = ("Has 8 partitions, but the media player "
                                     "needs 9. Make the disk again")
+                elif len(image.extents) > 1 or \
+                        Path(path).suffix == ".000":
+                    # Only one of several pieces may have been copied
+                    if qcow2_end(image) >= image.size:
+                        info.problem = "Incomplete: the last pieces are missing"
                 return info
             if image.size == QSPI_SIZE:
                 return identify_qspi(image)

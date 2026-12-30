@@ -285,13 +285,14 @@ class Bridge:
         self.send(CONTROL, json.dumps(message).encode())
 
     def drive_file(self, drive):
-        """Return the file and format of a drive.
+        """Return the file of a drive, and the formats it is in: the first is
+        inside the second.
 
         A disk made of several pieces becomes a small VMDK file that refers to
         them, so that nothing has to be copied.
         """
         if "extents" not in drive:
-            return local_path(drive["path"]), drive["format"]
+            return local_path(drive["path"]), [drive["format"]]
         lines = ["# Disk DescriptorFile", "version=1", "CID=fffffffe",
                  # No empty line: QEMU would then use the first piece twice
                  "parentCID=ffffffff", 'createType="twoGbMaxExtentFlat"']
@@ -312,14 +313,21 @@ class Bridge:
         name = f'{self.folder}/{drive["name"]}.vmdk'
         with open(name, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
-        return name, "vmdk"
+        inside = drive.get("format", "raw")
+        return name, ["vmdk"] if inside == "raw" else [inside, "vmdk"]
 
     def drive_option(self, drive):
         """The dumps are only read. What the IHU writes goes to a file of its
         own, which is kept, or for read-only disks to one that QEMU deletes."""
-        path, kind = self.drive_file(drive)
+        path, kinds = self.drive_file(drive)
         option = f'if={drive["interface"]},'
-        plain = f"{option}format={kind},file={quote(path)},snapshot=on"
+        plain = f"{option}format={kinds[0]},file={quote(path)},snapshot=on"
+        below = [f"{'file.' * i}driver={kind}"
+                 for i, kind in enumerate([*kinds, "file"])]
+        below.append(f"{'file.' * len(kinds)}filename={quote(path)}")
+        if len(kinds) > 1:
+            plain = ",".join([f"{option}format={kinds[0]}", *below[1:],
+                              "snapshot=on"])
         name = self.request.get("changes")
         if not name:
             return plain
@@ -331,6 +339,8 @@ class Bridge:
             pieces = [(e["path"] and local_path(e["path"]), e["offset"],
                        e["bytes"]) for e in original["extents"]]
             size = sum(e["bytes"] for e in original["extents"])
+            if original.get("format", "raw") != "raw":
+                size = disk_size(pieces[0][0], original["format"])
         else:
             file = local_path(original["path"])
             size = disk_size(file, original["format"])
@@ -348,15 +358,18 @@ class Bridge:
                 return plain
             os.makedirs(folder, exist_ok=True)
             make_layer(layer, size)
-        return (f"{option}format=qcow2,file={quote(layer)},"
-                f"backing.driver={kind},backing.file.driver=file,"
-                f"backing.file.filename={quote(path)}" +
+        return (f"{option}format=qcow2,file={quote(layer)}" +
+                "".join(f",backing.{part}" for part in below) +
                 (",snapshot=on" if read_only else ""))
+
+    def binary(self):
+        build = os.path.expanduser(self.request.get("build") or
+                                   "~/.cache/coconut/build")
+        return f"{build}/qemu-system-arm" + (".exe" if WINDOWS else "")
 
     def command_line(self):
         r = self.request
-        build = os.path.expanduser(r.get("build") or "~/.cache/coconut/build")
-        binary = f"{build}/qemu-system-arm" + (".exe" if WINDOWS else "")
+        binary = self.binary()
         if not os.access(binary, os.X_OK):
             raise StartError(f"QEMU is missing: there is no {binary}.\n" + (
                 "Install Coconut again, or run scripts/build-windows.sh."
@@ -431,6 +444,11 @@ class Bridge:
         return s
 
     def start(self):
+        binary = self.binary()
+        self.request["screens"] = [
+            s for s in self.request["screens"]
+            if not s.get("needs") or not os.path.exists(binary) or
+            mentions(binary, s["needs"].encode())]
         listeners = {QMP: self.listen("qmp"), SERIAL: self.listen("serial")}
         if self.request.get("agent"):
             listeners[AGENT] = self.listen("agent")

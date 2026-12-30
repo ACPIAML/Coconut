@@ -16,7 +16,7 @@
 #define VERSION     1
 
 enum { OP_HELLO = 1, OP_WRITE, OP_READ, OP_LIST, OP_MKDIR, OP_DELETE, OP_RUN,
-       OP_KILL, OP_PROCESSES };
+       OP_KILL, OP_PROCESSES, OP_SHARED };
 enum { EV_HELLO = 1, EV_EXIT, EV_DEBUG, EV_CRASH, EV_OUTPUT };
 
 #define MAX_REQUEST (256 * 1024)
@@ -417,6 +417,52 @@ static DWORD list_folder(const WCHAR *pattern, Out *o)
     return 0;
 }
 
+/* Shared memory of the IHU's programs, with the mutex they use for it */
+
+static DWORD shared_memory(In *in, const WCHAR *name, Out *o)
+{
+    WCHAR *lock_name = get_text(in);
+    DWORD offset = get_u32(in), size = get_u32(in), error = 0;
+    HANDLE lock = NULL, map = NULL;
+    BYTE *memory = NULL;
+
+    if (in->bad || in->left > size || size > MAX_REQUEST) {
+        LocalFree(lock_name);
+        return ERROR_INVALID_DATA;
+    }
+    lock = CreateMutex(NULL, FALSE, lock_name);
+    LocalFree(lock_name);
+    if (!lock) {
+        return GetLastError();
+    }
+    if (WaitForSingleObject(lock, 1000) != WAIT_OBJECT_0) {
+        CloseHandle(lock);
+        return ERROR_BUSY;
+    }
+    /* Making it is up to them. They hold the mutex to do that */
+    map = CreateFileMapping(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
+                            0x100, name);
+    if (!map) {
+        error = GetLastError();
+    } else if (GetLastError() != ERROR_ALREADY_EXISTS) {
+        error = ERROR_FILE_NOT_FOUND;
+    } else {
+        memory = MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 0);
+        error = memory ? 0 : GetLastError();
+    }
+    if (memory) {
+        put(o, memory + offset, size);
+        memcpy(memory + offset, in->data, in->left);
+        UnmapViewOfFile(memory);
+    }
+    if (map) {
+        CloseHandle(map);
+    }
+    ReleaseMutex(lock);
+    CloseHandle(lock);
+    return error;
+}
+
 static DWORD last_error(BOOL ok)
 {
     return ok ? 0 : GetLastError();
@@ -458,6 +504,9 @@ static DWORD handle(DWORD id, DWORD op, In *in, Out *o, BOOL *later)
         break;
     case OP_LIST:
         error = list_folder(path, o);
+        break;
+    case OP_SHARED:
+        error = shared_memory(in, path, o);
         break;
     case OP_MKDIR:
         attributes = GetFileAttributes(path);

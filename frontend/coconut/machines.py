@@ -140,6 +140,8 @@ class Machine:
     sound: bool = True
     hardware_log: bool = True
     agent: bool = True
+    android_auto: bool = False
+    car_android_auto: int = 0   # the value before, see android_auto.py
     read_only: bool = False     # forget what the IHU writes
     full_start: bool = False    # do not use the IHU's startup snapshot
     arguments: str = ""
@@ -365,6 +367,10 @@ def prepare(library, machine, patched=False):
             drive = {"name": slot["id"], "interface": slot["interface"]}
             if info and info.format != "raw":
                 drives.append({**drive, "path": path, "format": info.format})
+                with images.Image.open(path) as image:
+                    if len(image.extents) > 1:
+                        drives[-1]["extents"] = [asdict(e)
+                                                 for e in image.extents]
                 continue
             image = opened[slot["id"]] = open_slot(machine, slot)
         except images.ImageError as error:

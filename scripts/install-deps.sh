@@ -8,5 +8,5 @@ sudo apt-get update
 sudo apt-get install -y \
     build-essential ninja-build pkg-config flex bison git \
     python3-venv libglib2.0-dev libpixman-1-dev libfdt-dev \
-    libsdl2-dev libslirp-dev libpulse-dev libegl-dev libgles-dev \
+    libsdl2-dev libslirp-dev libusb-1.0-0-dev libpulse-dev libegl-dev libgles-dev \
     qemu-utils

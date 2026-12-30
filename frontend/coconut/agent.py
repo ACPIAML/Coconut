@@ -13,7 +13,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from . import ROOT, package
 
 (HELLO, WRITE, READ, LIST, MKDIR, DELETE, RUN, KILL,
- PROCESSES) = range(1, 10)
+ PROCESSES, SHARED) = range(1, 11)
 EV_HELLO, EV_EXIT, EV_DEBUG, EV_CRASH, EV_OUTPUT = range(1, 6)
 HEAD = struct.Struct("<III")
 CHUNK = 128 * 1024
@@ -162,6 +162,12 @@ class Agent(QObject):
         name = next(self.ids)
         self.replies[name] = reply
         self.send(HEAD.pack(len(data), name, operation) + data)
+
+    def shared_memory(self, name, lock, offset, size, reply, data=b""):
+        """Read shared memory of the IHU's programs, then write data there.
+        lock is the name of the mutex for it"""
+        self.request(SHARED, text(name) + text(lock) + u32(offset, size) +
+                     data, reply)
 
     def feed(self, data):
         self.buffer += data

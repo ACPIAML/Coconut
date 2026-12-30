@@ -19,11 +19,12 @@ from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame,
                                QStyledItemDelegate, QToolButton, QVBoxLayout,
                                QWidget)
 
-from . import INSTALLED, images, machines, style
+from . import INSTALLED, images, machines, style, usb
 from .agent import AgentError, selection
 from .debug import DebugPage
 from .car import CarPage
 from .debugger import DebuggerWindow
+from .dim import DriverDisplay
 from .editor import EmulatorSettings, safe_identify
 from .log import LogPage
 from .package import is_package
@@ -34,6 +35,7 @@ from .session import (FAILED, OFF, PAUSED, RUNNING, STARTING, STATE_NAMES,
                       STOPPING, Session, discard_changes)
 from .snapshots import Snapshots
 from .subcpu import SubCpuPage
+from .welcome import DumpTutorial, Welcome
 from .wizard import IhuWizard
 
 STATE_COLOURS = {OFF: "soft", STARTING: "warn", RUNNING: "good",
@@ -159,6 +161,9 @@ class Overview(QScrollArea):
                                             option.get("default"))
                 chosen += [f"{option['name'].lower()}: {e['name']}"
                            for e in option["choices"] if e["id"] == value]
+            if machine.android_auto and machine.agent and \
+                    board.get("android_auto"):
+                chosen.append("Android Auto on")
             if machine.debug_port:
                 chosen.append(f"debugger on port {machine.debug_port}" + (
                     ", waits at power-on" if machine.debug_wait else ""))
@@ -254,6 +259,8 @@ class Window(QMainWindow):
         self.panel_button.setChecked(saved.get("panel", True))
         if "debugger" in saved:
             self.debugger.set_place(saved["debugger"])
+        if "driver_display" in saved:
+            self.driver_display.restore(saved["driver_display"])
         self.clock = QTimer(self, interval=1000)
         self.clock.timeout.connect(self.tick)
         self.clock.start()
@@ -279,7 +286,7 @@ class Window(QMainWindow):
         top.addWidget(QLabel("Coconut", objectName="brand"), 1)
         self.add_button = QToolButton(toolTip="Add an IHU (Ctrl+N)")
         self.add_button.setAccessibleName("Add an IHU")
-        self.add_button.clicked.connect(self.add)
+        self.add_button.clicked.connect(lambda: self.add())
         top.addWidget(self.add_button)
         column.addLayout(top)
         self.list = QListWidget()
@@ -304,14 +311,15 @@ class Window(QMainWindow):
         appearance = QPushButton("Appearance…", objectName="flat")
         self.appearance_menu = menu = QMenu(appearance)
         group = QActionGroup(menu)
-        for name, title in (("system", "Same as the system"),
-                            ("light", "Light"), ("dark", "Dark")):
+        self.appearances = {}
+        for name, title in style.NAMES.items():
             action = menu.addAction(title)
             action.setCheckable(True)
             action.setChecked(name == style.chosen)
             action.triggered.connect(
                 lambda _, n=name: self.change_appearance(n))
             group.addAction(action)
+            self.appearances[name] = action
         appearance.clicked.connect(lambda: menu.popup(
             appearance.mapToGlobal(QPoint(0, -menu.sizeHint().height()))))
         row = QHBoxLayout()
@@ -331,8 +339,11 @@ class Window(QMainWindow):
                                 objectName="soft"), 0,
                          Qt.AlignmentFlag.AlignCenter)
         first = QPushButton("Add an IHU…", objectName="primary")
-        first.clicked.connect(self.add)
+        first.clicked.connect(lambda: self.add())
         column.addWidget(first, 0, Qt.AlignmentFlag.AlignCenter)
+        guide = QPushButton("How to dump your car…", objectName="flat")
+        guide.clicked.connect(self.explain_dumps)
+        column.addWidget(guide, 0, Qt.AlignmentFlag.AlignCenter)
         column.addStretch()
         self.pages.addWidget(self.empty)
 
@@ -355,6 +366,7 @@ class Window(QMainWindow):
                                DebugPage())
         self.debugger = DebuggerWindow()
         self.debugger.shown.connect(self.debugger_button.setChecked)
+        self.driver_display = DriverDisplay(self)
         self.panel.closed.connect(
             lambda: self.panel_button.setChecked(False))
         holder = QWidget()
@@ -383,6 +395,7 @@ class Window(QMainWindow):
                              ("Ctrl+K", lambda: self.toggle_page("car")),
                              ("Ctrl+U", lambda: self.toggle_page("subcpu")),
                              ("Ctrl+M", self.debugger_button.click),
+                             ("Ctrl+I", self.show_driver_display),
                              ("Ctrl+D", lambda: self.toggle_page("debug"))):
             QShortcut(QKeySequence(keys), self, activated=action)
 
@@ -426,7 +439,7 @@ class Window(QMainWindow):
         self.app_menu = QMenu(self)
         self.app_menu.aboutToShow.connect(self.fill_app_menu)
         self.app_button.setMenu(self.app_menu)
-        self.usb_button = tool("USB", "usb", "USB stick")
+        self.usb_button = tool("USB", "usb", "USB devices")
         self.usb_button.setPopupMode(
             QToolButton.ToolButtonPopupMode.InstantPopup)
         self.usb_menu = QMenu(self)
@@ -461,6 +474,7 @@ class Window(QMainWindow):
 
     def change_appearance(self, name):
         style.choose(name)
+        self.appearances[style.chosen].setChecked(True)
         self.change_scheme()
         self.library.settings["appearance"] = name
         self.attempt(self.library.save_settings)
@@ -512,6 +526,7 @@ class Window(QMainWindow):
             self.session = None
             self.panel.show_session(None)
             self.debugger.show_session(None)
+            self.driver_display.show_session(None)
         self.pages.setCurrentIndex(1 if self.library.machines else 0)
         self.list.setFocus()
 
@@ -520,6 +535,7 @@ class Window(QMainWindow):
             self.session = item.data(Qt.ItemDataRole.UserRole)
             self.panel.show_session(self.session)
             self.debugger.show_session(self.session)
+            self.driver_display.show_session(self.session)
             self.refresh()
 
     def list_menu(self, position):
@@ -584,8 +600,9 @@ class Window(QMainWindow):
             page = QWidget()
             row = QHBoxLayout(page)
             row.setContentsMargins(12, 12, 2, 12)
-            for i in range(len(session.board["screens"])):
-                row.addWidget(ScreenView(session, i), 1)
+            for i, screen in enumerate(session.board["screens"]):
+                if not screen.get("messages"):     # Has its own window
+                    row.addWidget(ScreenView(session, i), 1)
             self.views[name] = page
             self.stack.addWidget(page)
         return self.views[name]
@@ -621,6 +638,8 @@ class Window(QMainWindow):
                 text += " and own NK" if files else ": own NK"
         if s.usb:
             text += f", USB: {', '.join(s.usb.values())}"
+        if s.capture and s.active:
+            text += ", recording internet"
         self.state.setText(text)
 
     def toggle_page(self, name):
@@ -648,6 +667,15 @@ class Window(QMainWindow):
             self.debugger.activateWindow()
         else:
             self.debugger.close()
+
+    def show_driver_display(self):
+        """Or close it"""
+        window = self.driver_display
+        if window.isVisible():
+            window.close()
+        elif self.session and self.session.active and \
+                window.number(self.session) is not None:
+            window.show()
 
     def show_place(self, address, program):
         """Something in the log was chosen"""
@@ -722,6 +750,9 @@ class Window(QMainWindow):
         page = self.session and self.views.get(self.session.machine.id)
         shots = [i for v in page.findChildren(ScreenView)
                  if not (i := v.image()).isNull()] if page else []
+        extra = self.driver_display.picture.image
+        if self.driver_display.isVisible() and not extra.isNull():
+            shots.append(extra)
         if not shots:
             return
         folder = Path(QStandardPaths.writableLocation(
@@ -866,6 +897,9 @@ class Window(QMainWindow):
         # plugged in
         free = not (session.usb or session.usb_busy)
         menu.addAction("Plug in a disk image…", self.plug_usb).setEnabled(free)
+        devices = menu.addMenu("Plug in a USB device")
+        devices.setEnabled(free)
+        devices.aboutToShow.connect(lambda: self.fill_usb_devices(devices))
         for stick, name in session.usb.items():
             menu.addAction(f"Unplug {name}",
                            lambda s=stick: session.eject_usb(s))
@@ -875,6 +909,51 @@ class Window(QMainWindow):
         switch.setChecked(bool(self.library.settings.get("usb_read_only")))
         switch.setEnabled(free)
         switch.toggled.connect(self.set_usb_read_only)
+
+    def fill_usb_devices(self, menu):
+        session = self.session
+
+        def show(devices):
+            try:
+                menu.clear()
+            except RuntimeError:
+                return              # closed in the meantime
+            for device in devices:
+                menu.addAction(device.title.replace("&", "&&"),
+                               lambda d=device: self.plug_device(session, d))
+            if not devices:
+                menu.addAction("No devices found").setEnabled(False)
+
+        menu.clear()
+        menu.addAction("Looking…").setEnabled(False)
+        session.list_usb(show)
+
+    def plug_device(self, session, device):
+        box = QMessageBox(self)
+        box.setWindowTitle("USB device")
+        box.setText(device.title)
+        box.setStandardButtons(QMessageBox.StandardButton.Cancel)
+        if device.needs_usbdk:
+            box.setInformativeText(
+                "Windows only hands over this device if UsbDk is installed. "
+                "After installing it, start the IHU again.")
+            action = box.addButton("Get UsbDk",
+                                   QMessageBox.ButtonRole.AcceptRole)
+        else:
+            box.setInformativeText(
+                "This computer cannot use it until you unplug it from the IHU." +
+                (" The IHU can change the files on it." if device.is_disk
+                 else ""))
+            action = box.addButton("Plug in",
+                                   QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(action)
+        box.exec()
+        if box.clickedButton() is not action:
+            return
+        if device.needs_usbdk:
+            QDesktopServices.openUrl(QUrl(usb.USBDK_PAGE))
+        else:
+            session.insert_usb_device(device)
 
     def set_usb_read_only(self, wanted):
         self.library.settings["usb_read_only"] = wanted
@@ -903,10 +982,39 @@ class Window(QMainWindow):
                        ).setEnabled(not s.active)
         menu.addAction("Remove…", self.remove).setEnabled(not s.active)
         menu.addSeparator()
+        if self.driver_display.number(s) is not None:
+            action = menu.addAction("Driver display\tCtrl+I",
+                                    self.show_driver_display)
+            action.setCheckable(True)
+            action.setChecked(self.driver_display.isVisible())
+            action.setEnabled(s.active or self.driver_display.isVisible())
+        if s.capture:
+            menu.addAction("Stop recording internet traffic",
+                           lambda: s.record(""))
+        elif s.internet is not None:
+            menu.addAction("Record internet traffic…", self.record_traffic)
         menu.addAction("Open hardware log", self.open_hardware_log
                        ).setEnabled(bool(s.hardware_log))
         menu.addAction("Copy QEMU command", self.copy_command
                        ).setEnabled(bool(s.command))
+
+    def record_traffic(self):
+        s = self.session
+        if not s.internet:
+            QMessageBox.information(
+                self, "Coconut", "This IHU has no internet. Switch it off, "
+                "then turn on Internet in Change setup > Options.")
+            return
+        name = f"{s.machine.id} {datetime.now():%Y-%m-%d %H-%M}.pcap"
+        folder = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DocumentsLocation)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Record internet traffic", str(Path(folder, name)),
+            "Captures for Wireshark (*.pcap)")
+        if path:
+            s.record(str(Path(path)))
+            if not s.active:
+                self.say("Records from the next start on")
 
     def open_hardware_log(self):
         if not QDesktopServices.openUrl(
@@ -926,13 +1034,32 @@ class Window(QMainWindow):
             QMessageBox.warning(self, "Coconut", f"Not saved: {error}")
             return False
 
-    def add(self):
+    def welcome(self):
+        """Before the window is shown for the first time"""
+        settings = self.library.settings
+        if settings.get("welcomed") or self.library.machines:
+            return
+        dialog = Welcome(self.library, self.change_appearance)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        settings["welcomed"] = True
+        self.attempt(self.library.save_settings)
+        if accepted:
+            QTimer.singleShot(0, self, lambda: self.add(dialog.folder))
+
+    def explain_dumps(self):
+        dialog = DumpTutorial(self.library, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.add(dialog.folder)
+
+    def add(self, folder=""):
+        """folder: where to look for dumps first"""
         if not self.library.boards:
             return
         board = next(iter(self.library.boards.values()))
         machine = machines.Machine(
             "", self.library.new_name(board["name"]), board["id"])
-        dialog = IhuWizard(self.library, machine, self, new=True)
+        dialog = IhuWizard(self.library, machine, self, new=True,
+                           folder=folder)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             machine.id = self.library.new_id(machine.name)
             if self.attempt(self.library.save, machine):
@@ -1003,6 +1130,7 @@ class Window(QMainWindow):
             self.drop_screens(self.session)
             self.panel.show_session(None)
             self.debugger.show_session(None)
+            self.driver_display.show_session(None)
             self.debugger.console.forget(self.session)
             self.sessions.pop(machine.id).deleteLater()
             self.fill_list()
@@ -1033,7 +1161,9 @@ class Window(QMainWindow):
         settings["panel"] = self.panel_button.isChecked()
         settings["panel_page"] = self.panel.current
         settings["debugger"] = self.debugger.place()
+        settings["driver_display"] = self.driver_display.place()
         self.debugger.close()
+        self.driver_display.close()
         if self.session:
             settings["last"] = self.session.machine.id
         try:

@@ -1,11 +1,16 @@
-# Coconut
+# Coconut - Volvo IHU emulator
 
-Coconut runs the infotainment unit (IHU) of a Volvo on your PC. It emulates the
-hardware, so the unit's own bootloader, Windows CE and applications start from
-unmodified dumps, and you can use them with the mouse.
+Coconut emulates the IHU (Infotainment Head Unit) of a Volvo SPA system (Sensus).
 
 It is built on [QEMU](https://www.qemu.org) and runs on Windows 10 and 11,
 and on Linux.
+
+![Coconut interface](screenshots/coconut_ui.png)
+
+## AI WARNING
+
+Coconut was developed PRIMARILY by artificial intelligence and guided by me.\
+I have tested its code quality and it does its job. I make no claims on whether it's better than anything else.
 
 > **You need dumps of your own IHU.** Coconut contains no software of Volvo or
 > Mitsubishi Electric, and is not connected with either of them.
@@ -37,7 +42,8 @@ Electric (Renesas R-Car H2), with software SPAPlus 12.02.00.01 for China.
 1. Install Coconut with `Coconut-…-setup.exe` from the
    [releases](https://github.com/ACPIAML/Coconut/releases), or
    build it yourself with `scripts/build-windows.sh`.
-2. Choose **Add an IHU**, and follow the steps to select your dumps.
+2. Open Coconut and choose **Get started**. It shows how to dump your car, and then
+   helps you add your IHU.
 3. Press **F5** to switch the IHU on.
 
 To describe another IHU model, see [IHU models](frontend/coconut/boards/README.md).

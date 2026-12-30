@@ -23,6 +23,8 @@ class Rfb:
         self.width = self.height = 0
         self.pixels = bytearray()
         self.ready = False
+        self.watched = True     # by someone, see watch()
+        self.waiting = None
         self.moving_until = self.last_awake = 0
         self.protocol = self.run()
         self.need = next(self.protocol)
@@ -58,7 +60,7 @@ class Rfb:
                   struct.pack(">BxHii", 2, 2, RAW, DESKTOP_SIZE))
         self.resize(width, height)
         self.ready = True
-        self.request(False)
+        self.ask(False)
         while True:
             kind, = yield 1
             if kind == 0:
@@ -86,7 +88,7 @@ class Rfb:
                 raise ConnectionError(f"Unknown screen encoding {encoding}")
             elif w and h:
                 self.draw(x, y, w, h, (yield w * h * 4))
-        self.request(not resized)
+        self.ask(not resized)
         self.moving_until = time.monotonic() + 1
         self.updated()
 
@@ -115,6 +117,24 @@ class Rfb:
         self.send(struct.pack(">BBHHHH", 3, incremental, 0, 0, self.width,
                               self.height))
 
+    def ask(self, incremental):
+        """Request the next update, but only once there is a use for it"""
+        with self.lock:
+            if not self.watched:
+                self.waiting = incremental
+                return
+        self.request(incremental)
+
+    def watch(self, watched):
+        """QEMU sends nothing for a screen that nobody looks at"""
+        with self.lock:
+            self.watched = watched
+            waiting = self.waiting if watched else None
+            if watched:
+                self.waiting = None
+        if waiting is not None:
+            self.request(waiting)
+
     def pointer(self, x, y, down):
         if self.ready:
             self.moving_until = time.monotonic() + 1
@@ -128,7 +148,7 @@ class Rfb:
         delays the first change after a pause. Any input message ends it, and
         an empty clipboard is one that the guest does not see.
         """
-        if self.ready and (now < self.moving_until or
-                           now > self.last_awake + 0.1):
+        if self.ready and self.watched and (
+                now < self.moving_until or now > self.last_awake + 0.1):
             self.last_awake = now
             self.send(struct.pack(">B3xI", 6, 0))

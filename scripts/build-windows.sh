@@ -18,7 +18,8 @@ if [[ ! -f build.ninja ]]; then
         --target-list=arm-softmmu --without-default-features \
         --enable-tcg --enable-system --enable-tools --enable-fdt=system \
         --enable-slirp --enable-vnc --enable-dsound --enable-vmdk --enable-hmp \
-        --enable-pixman --disable-docs --disable-guest-agent
+        --enable-pixman --enable-libusb --disable-docs \
+        --disable-guest-agent
 fi
 ninja -j "${JOBS:-$(nproc)}" qemu-system-arm.exe qemu-img.exe
 echo "Built $build/qemu-system-arm.exe"

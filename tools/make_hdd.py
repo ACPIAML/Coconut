@@ -2,13 +2,15 @@
 """Build a hard disk image from the files of the IHU's disk partitions.
 
 usage: make_hdd.py SOURCE OUTPUT.qcow2 [--size GIB]
-       make_hdd.py --empty OUTPUT.qcow2 [--size GIB]
+       make_hdd.py --empty [--map] OUTPUT.qcow2 [--size GIB]
 
 SOURCE holds a directory for each partition, named as Windows CE mounts them:
 HDD (or HDD1) is the first partition, HDD2 the second and so on up to HDD9.
 Partitions without a directory are left empty; other directories are ignored.
 SOURCE is only read. With --empty all partitions are empty: the IHU starts with
-such a disk too, and creates the folders and databases that it needs.
+such a disk too, and creates the folders and databases that it needs. With
+--map, HDD2 gets the map without roads of make_map.py: without a map, navigation
+does not start.
 
 Windows CE looks for nine partitions, and its media player only works if HDD4
 and HDD9 can be mounted. The layout of the original disk is not known. This
@@ -19,6 +21,7 @@ import argparse
 import os
 import struct
 import sys
+import tempfile
 import time
 
 SECTOR = 512
@@ -321,19 +324,30 @@ def main():
     parser.add_argument("output")
     parser.add_argument("--empty", action="store_true",
                         help="make a disk without files")
+    parser.add_argument("--map", action="store_true",
+                        help="with --empty: add a map without roads")
     parser.add_argument("--size", type=int, default=4,
                         help="size of each partition in GiB (default 4)")
     args = parser.parse_intermixed_args()
     if args.empty == bool(args.source):
         parser.error("give either SOURCE or --empty")
+    if args.map and args.source:
+        parser.error("--map is only for --empty")
     if args.source and not any(find_source(args.source, n + 1)
                                for n in range(PARTITIONS)):
         sys.exit(f"{args.source}: no HDD directories")
 
     temporary = args.output + ".tmp"
-    with open(temporary, "w+b") as file:
+    with (tempfile.TemporaryDirectory() as folder,
+          open(temporary, "w+b") as file):
+        source = args.source
+        if args.map:
+            import make_map
+            source = folder
+            for market in make_map.MARKETS:
+                make_map.make(os.path.join(folder, "HDD2"), market)
         image = Qcow2(file)
-        build(args.source, image, args.size)
+        build(source, image, args.size)
         image.finish()
     os.replace(temporary, args.output)
     print(f"wrote {args.output}")

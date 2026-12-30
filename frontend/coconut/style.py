@@ -107,7 +107,7 @@ QMenu::separator { height: 1px; background: %(line)s; margin: 4px 6px; }
     border-radius: 6px; padding: 4px; outline: 0; }
 #values::item { padding: 2px 6px; }
 #values::item:selected { background: %(chosen)s; color: %(text)s; }
-#debugger { background: %(window)s; }
+#debugger, #dim { background: %(window)s; }
 #debugger #values { border: 0; padding: 0; }
 #line { background: %(line)s; border: 0; }
 #values QHeaderView::section { background: transparent; }
@@ -170,6 +170,8 @@ ICONS = {
     "right": '<path d="M9 5l7 7-7 7"/>',
     "down": '<path d="M5 9l7 7 7-7"/>',
     "check": '<path d="M5 12.500l5 5 9-11" stroke-width="3"/>',
+    "unknown": '<path d="M8 9a4 4 0 1 1 6 3.400c-1.400.8-2 1.500-2 3'
+               'M12 19.500h.01"/>',
     "coconut": '<g stroke="none"><circle cx="12" cy="12" r="9.5" '
                'fill="#5a3b28"/><circle cx="12" cy="12" r="7.2" '
                'fill="#f6f1e7"/><circle cx="12" cy="12" r="4.3" '
@@ -179,6 +181,7 @@ ICONS = {
 
 SCHEMES = {"system": Qt.ColorScheme.Unknown, "light": Qt.ColorScheme.Light,
            "dark": Qt.ColorScheme.Dark}
+NAMES = {"system": "Same as the system", "light": "Light", "dark": "Dark"}
 chosen = "system"
 
 
@@ -218,6 +221,18 @@ def icon(name, colour="text"):
             painter.end()
             result.addPixmap(pixmap, mode)
     return result
+
+
+def drawing(name, size, ratio=1.0):
+    """An icon in any size, for a screen with this many pixels for each unit"""
+    pixmap = QPixmap(round(size * ratio), round(size * ratio))
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    QSvgRenderer(QByteArray(svg(name, colours()["text"]).encode())).render(
+        painter)
+    painter.end()
+    pixmap.setDevicePixelRatio(ratio)
+    return pixmap
 
 
 def apply(app, folder):

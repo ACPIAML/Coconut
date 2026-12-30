@@ -6,32 +6,24 @@ import subprocess
 import sys
 import threading
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, QRect, QSize, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPen
+from PySide6.QtCore import QRect, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (QAbstractButton, QButtonGroup, QCheckBox,
-                               QComboBox, QDialog, QDialogButtonBox,
-                               QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+                               QComboBox, QDialog, QFileDialog, QFrame,
+                               QGridLayout, QHBoxLayout,
                                QLabel, QLineEdit, QMessageBox, QProgressBar,
                                QPushButton, QScrollArea, QSpinBox,
                                QStackedWidget, QVBoxLayout, QWidget)
 
-from . import FIRMWARE, ROOT, engine, images, machines, style
+from . import FIRMWARE, engine, images, machines, style
+from .disk import BlankDiskWindow, DiskMaker, new_name
 from .editor import SlotEditor, safe_identify
 from .guide import GuideDialog, Picture, add_pictures, heading, words
 from .task import Task
 
-DUMP_GUIDE = ROOT / "docs" / "dump-spec.md"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 GDB_PORT = 1234
 OPEN, GOOD, WARN, SKIPPED = "open", "good", "warn", "skipped"
-
-
-def wsl_command(library, *command):
-    """A command where the emulator runs: in WSL on Windows"""
-    if sys.platform != "win32":
-        return list(command)
-    name = library.settings.get("wsl")
-    return ["wsl.exe", *(["-d", name] if name else []), "--exec", *command]
 
 
 class Card(QFrame):
@@ -117,7 +109,8 @@ class IdentityPage(Page):
         self.boards = QButtonGroup(self)
         for board in wizard.library.boards.values():
             screens = ", ".join(f"{s['width']} × {s['height']}"
-                                for s in board["screens"])
+                                for s in board["screens"]
+                                if not s.get("messages"))
             button = Choice(board["name"], board["description"] +
                             (f"\nScreen: {screens}" if screens else ""))
             button.setProperty("board", board["id"])
@@ -265,8 +258,7 @@ class DumpsPage(Page):
                 objectName="soft"), i, 1, Qt.AlignmentFlag.AlignTop)
             grid.addWidget(words(slot.get("missing", "")), i, 2)
         self.column.addLayout(grid)
-        self.guide = guide
-        if guide.get("get"):
+        if guide.get("dump"):
             button = QPushButton("How to make dumps…")
             button.clicked.connect(self.explain)
             self.column.addWidget(button, 0, Qt.AlignmentFlag.AlignLeft)
@@ -277,21 +269,10 @@ class DumpsPage(Page):
         self.finish()
 
     def explain(self):
-        dialog = GuideDialog("How to make dumps", self.guide, self)
-        if DUMP_GUIDE.is_file():
-            button = QPushButton("Open the dumping guide")
-            button.setToolTip(str(DUMP_GUIDE))
-            button.clicked.connect(self.open_guide)
-            dialog.buttons.addButton(
-                button, QDialogButtonBox.ButtonRole.ActionRole)
-        dialog.exec()
-
-    @staticmethod
-    def open_guide():
-        # Windows may have no program for .md files
-        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(DUMP_GUIDE))):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(
-                str(DUMP_GUIDE.parent)))
+        from .welcome import DumpTutorial   # It uses the pages of this file
+        dialog = DumpTutorial(self.wizard.library, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.wizard.find(dialog.folder)
 
     def searching(self, folder):
         self.find.setEnabled(False)
@@ -336,7 +317,7 @@ class SlotPage(Page):
         self.editor.changed.connect(self.changed)
         card.column.addWidget(self.editor)
         if slot.get("builder") == "hdd-folders":
-            self.builder = DiskBuilder(wizard)
+            self.builder = DiskBuilder(wizard, slot.get("blank_disk"))
             self.builder.built.connect(self.editor.file.choose)
             card.column.addWidget(self.builder)
         self.column.addWidget(card)
@@ -354,51 +335,16 @@ class SlotPage(Page):
         return WARN if self.slot.get("required") else SKIPPED
 
 
-class BlankDiskDialog(QDialog):
-    """Explains a blank hard disk before one is made"""
-
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.setWindowTitle("Create a blank hard disk")
-        self.setFixedWidth(500)
-        column = QVBoxLayout(self)
-        column.setContentsMargins(24, 20, 24, 18)
-        column.setSpacing(8)
-        column.addWidget(words(
-            "Nine empty partitions, for an IHU without a copy of its hard "
-            "disk. The IHU adds the folders and databases it needs."))
-        for title, lines in (
-                ("Works", ("Home screen", "Radio")),
-                ("Does not work", ("Navigation",
-                                   "Voice recognition", "Owner's manual")),
-                ("Not known", ("Apps that need files from the disk, such as "
-                               "the browser",))):
-            column.addWidget(heading(title))
-            for line in lines:
-                column.addWidget(QLabel(f"•  {line}"))
-        column.addSpacing(6)
-        column.addWidget(words("You can switch to a real copy later.", "soft"))
-        column.addSpacing(8)
-        buttons = QDialogButtonBox()
-        self.create = QPushButton("Choose where to save…",
-                                  objectName="primary")
-        buttons.addButton(self.create, QDialogButtonBox.ButtonRole.AcceptRole)
-        buttons.addButton(QPushButton("Cancel"),
-                          QDialogButtonBox.ButtonRole.RejectRole)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        column.addWidget(buttons)
-
-
 class DiskBuilder(QWidget):
-    """Runs tools/make_hdd.py"""
+    """Makes a hard disk, from folders or a blank one"""
     built = Signal(str)
 
-    def __init__(self, wizard):
+    def __init__(self, wizard, contents=None):
         super().__init__()
-        self.wizard = wizard
-        self.process = None
-        self.output = self.messages = ""
+        self.wizard, self.contents = wizard, contents
+        self.maker = DiskMaker(wizard.library, self)
+        self.maker.done.connect(self.finished)
+        self.maker.failed.connect(self.show_problem)
         column = QVBoxLayout(self)
         column.setContentsMargins(0, 0, 0, 0)
         row = QHBoxLayout()
@@ -407,9 +353,10 @@ class DiskBuilder(QWidget):
                                "and so on")
         self.button.clicked.connect(self.choose)
         row.addWidget(self.button)
-        self.empty_button = QPushButton("Create a blank hard disk…")
-        self.empty_button.clicked.connect(self.choose_empty)
-        row.addWidget(self.empty_button)
+        self.blank_button = QPushButton("Create a blank hard disk…",
+                                        visible=bool(contents))
+        self.blank_button.clicked.connect(self.make_blank)
+        row.addWidget(self.blank_button)
         self.progress = QProgressBar(maximum=0, textVisible=False,
                                      visible=False)
         self.progress.setMaximumWidth(140)
@@ -422,7 +369,7 @@ class DiskBuilder(QWidget):
 
     @property
     def busy(self):
-        return self.process is not None
+        return self.maker.busy
 
     def say(self, text, name="soft"):
         self.text.setText(text)
@@ -440,85 +387,38 @@ class DiskBuilder(QWidget):
             self.say("No folders named HDD1, HDD2 and so on in "
                      f"{source}", "warn")
             return
-        output = self.ask_output("HDD")
+        output = QFileDialog.getSaveFileName(
+            self, "Save the disk image as", str(new_name("HDD")),
+            "Disk images (*.qcow2)")[0]
         if output:
             self.build(source, output, folders)
 
-    def choose_empty(self):
-        if BlankDiskDialog(self).exec() != QDialog.DialogCode.Accepted:
-            return
-        output = self.ask_output("HDD blank")
-        if output:
-            self.build(None, output)
+    def make_blank(self):
+        window = BlankDiskWindow(self.wizard.library, self.contents, self)
+        if window.exec() == QDialog.DialogCode.Accepted:
+            self.finished(window.maker.output)
 
-    def ask_output(self, name):
-        target, n = FIRMWARE / f"{name}.qcow2", 2
-        while target.exists():
-            target, n = FIRMWARE / f"{name} {n}.qcow2", n + 1
-        return QFileDialog.getSaveFileName(
-            self, "Save the disk image as", str(target),
-            "Disk images (*.qcow2)")[0]
+    def build(self, source, output, folders):
+        self.set_busy(True)
+        self.say(f"Making the disk from {', '.join(folders)}…")
+        self.maker.start(source, output)
 
-    def build(self, source, output, folders=()):
-        """Without a source, the disk is empty"""
-        self.output, self.messages = str(Path(output)), ""
-        # wslpath takes forward slashes, which nothing on the way changes
-        paths = [Path(p).as_posix()
-                 for p in (ROOT / "tools/make_hdd.py", source or ROOT, output)]
-        what = '"$2"' if source else "--empty"
-        script = f'exec python3 -u "$1" {what} "$3"'
-        if sys.platform == "win32":
-            what = what.replace("$2", "$b")
-            script = ('a=$(wslpath -u "$1") && b=$(wslpath -u "$2") && '
-                      'c=$(wslpath -u "$(dirname "$3")")/$(basename "$3") && '
-                      f'exec python3 -u "$a" {what} "$c"')
-        command = wsl_command(self.wizard.library, "sh", "-c", script, "sh",
-                              *paths)
-        self.process = QProcess(self)
-        if engine.native(self.wizard.library.settings):
-            command = [*engine.helper("make-hdd", ROOT / "tools/make_hdd.py"),
-                       str(source) if source else "--empty", self.output]
-            environment = QProcessEnvironment()
-            for name, value in engine.environment().items():
-                environment.insert(name, value)
-            self.process.setProcessEnvironment(environment)
-        self.process.setProcessChannelMode(
-            QProcess.ProcessChannelMode.MergedChannels)
-        self.process.finished.connect(self.finished)
-        self.process.errorOccurred.connect(self.failed)
-        self.button.setEnabled(False)
-        self.empty_button.setEnabled(False)
-        self.progress.show()
-        self.say(f"Making the disk from {', '.join(folders)}…" if source
-                 else "Making a blank disk…")
-        self.process.start(command[0], command[1:])
+    def set_busy(self, busy):
+        self.button.setEnabled(not busy)
+        self.blank_button.setEnabled(not busy)
+        self.progress.setVisible(busy)
 
-    def failed(self, error):
-        if error == QProcess.ProcessError.FailedToStart:
-            self.finished(1)
+    def show_problem(self, text):
+        self.set_busy(False)
+        self.say(text, "warn")
 
-    def finished(self, code, *_):
-        if not self.process:
-            return
-        text = bytes(self.process.readAll()).replace(b"\0", b"").decode(
-            "utf-8", "replace").strip()
-        self.process.deleteLater()
-        self.process = None
-        self.button.setEnabled(True)
-        self.empty_button.setEnabled(True)
-        self.progress.hide()
-        if code or not Path(self.output).is_file():
-            self.say("Could not make the disk. " + (
-                text or "The program for it did not start.")[-800:], "warn")
-            return
+    def finished(self, output):
+        self.set_busy(False)
         self.say("")                    # The page shows the new file
-        self.built.emit(self.output)
+        self.built.emit(output)
 
     def stop(self):
-        if self.process:
-            process, self.process = self.process, None
-            process.kill()
-            process.waitForFinished(2000)
+        self.maker.stop()
 
 
 class OptionsPage(Page):
@@ -553,6 +453,11 @@ class OptionsPage(Page):
                 self.row(option["name"], option.get("description", ""),
                          choice)
                 self.options[option["id"]] = choice
+        self.android_auto = QCheckBox("On", checked=machine.android_auto)
+        if board.get("android_auto"):
+            self.row("Android Auto", "For an IHU from a car where it is "
+                                     "switched off. Needs the helper in "
+                                     "Windows CE.", self.android_auto)
         self.group("Debugging")
         self.agent = QCheckBox("On", checked=machine.agent)
         if board.get("agent"):
@@ -575,6 +480,7 @@ class OptionsPage(Page):
         self.row("Wait at power-on", "Lets you connect the debugger before "
                                      "the first instruction.", self.wait)
         self.gdb.toggled.connect(self.check)
+        self.agent.toggled.connect(self.check)
         self.arguments = QLineEdit(machine.arguments)
         self.arguments.setPlaceholderText("None")
         self.arguments.textChanged.connect(self.check)
@@ -618,6 +524,7 @@ class OptionsPage(Page):
     def check(self, *_):
         self.port.setEnabled(self.gdb.isChecked())
         self.wait.setEnabled(self.gdb.isChecked())
+        self.android_auto.setEnabled(self.agent.isChecked())
         problem = ""
         try:
             machines.split_arguments(self.arguments.text())
@@ -638,6 +545,7 @@ class OptionsPage(Page):
         machine.graphics = self.graphics.currentData()
         machine.sound = self.sound.isChecked()
         machine.agent = self.agent.isChecked()
+        machine.android_auto = self.android_auto.isChecked()
         machine.read_only = self.read_only.isChecked()
         machine.full_start = self.full_start.isChecked()
         machine.hardware_log = self.hardware_log.isChecked()
@@ -747,7 +655,7 @@ class ReviewPage(Page):
             return WARN, f"QEMU is missing in {build}"
         try:
             done = subprocess.run(
-                wsl_command(library, "python3", "-c", test, build),
+                engine.wsl_command(library.settings, "python3", "-c", test, build),
                 capture_output=True, timeout=60, creationflags=NO_WINDOW)
         except (OSError, subprocess.TimeoutExpired):
             return WARN, ("WSL is needed but does not answer. Install it "
@@ -825,7 +733,8 @@ class StepButton(QAbstractButton):
 class IhuWizard(QDialog):
     """Changes machine only when it is accepted"""
 
-    def __init__(self, library, machine, parent=None, new=False):
+    def __init__(self, library, machine, parent=None, new=False,
+                 folder=""):
         super().__init__(parent)
         self.library, self.machine, self.new = library, machine, new
         self.board = library.boards.get(machine.board) or \
@@ -876,7 +785,9 @@ class IhuWizard(QDialog):
         self.build_pages(machine.storage, machine.options)
         self.go(0)
         self.original = asdict(self.result_machine())
-        if new and FIRMWARE.is_dir():
+        if folder:
+            self.find(folder)
+        elif new and FIRMWARE.is_dir():
             self.find(FIRMWARE)
 
     # Pages
