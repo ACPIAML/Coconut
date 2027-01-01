@@ -243,6 +243,23 @@
       ]
     },
     {
+      "id": "camera",
+      "name": "Parking camera",
+      "description": "Shows a test pattern when you shift to reverse.",
+      "default": "on",
+      "choices": [
+        {
+          "id": "on",
+          "name": "On",
+          "args": [
+            "-global",
+            "volvo-ihu-camera.kind=5"
+          ]
+        },
+        {"id": "off", "name": "Not installed"}
+      ]
+    },
+    {
       "id": "internet",
       "name": "Internet",
       "description": "The IHU may contact Volvo's servers.",

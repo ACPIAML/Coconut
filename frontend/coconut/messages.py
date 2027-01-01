@@ -80,12 +80,27 @@ def ignition(d):
     return IGNITION[d[4]].lower()
 
 
+# The last byte. The early display driver sends another one before it
+VIEWS = {0: "none", 1: "rear", 2: "rear, zoomed", 7: "from above"}
+
+
+def view(d):
+    return VIEWS.get(d[-1], str(d[-1]))
+
+
 NAMES = {
     "0181": ("Button", choice({0: "released", 0x5a: "home"})),
+    "5302": ("Asks whether the camera is ready", None),
     "5303": ("Asks for the gear", None),
+    "5305": ("Asks for the camera view", None),
     "5306": ("Asks for the doors", None),
     "530a": ("Asks for the motion", None),
+    "530e": ("Camera guide lines", choice({0: "off", 1: "on"})),
+    "5312": ("Wants a camera view", view),
+    "5315": ("Takes over the camera", None),
     "5383": ("Gear", GEAR),
+    "5384": ("Camera status", None),
+    "5385": ("Camera view", view),
     "5386": ("Doors", None),
     "538a": ("Motion, for the camera", MOTION),
     "8103": ("Programs have been told to stop", None),
@@ -96,8 +111,10 @@ NAMES = {
     "8585": ("Car status", ignition),
     "9118": ("Asks for the volume compensation", None),
     "9504": ("Play a tap sound", lambda d: str(d[0])),
+    "960b": ("Asks for the camera and language", None),
     "960f": ("Asks for the equipment and status", None),
     "968a": ("Equipment of the car", None),
+    "968b": ("Camera and language", None),
     "968f": ("Car status", ignition),
     "9c01": ("Display power", switch),
     "a208": ("The clock was set", date),

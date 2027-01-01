@@ -708,7 +708,11 @@ class Session(QObject):
 
     def snapshot_mismatch(self, entry):
         made = entry["details"].get("setup")
-        if made and made != self.setup():
+        now = self.setup()
+        if made:
+            # Options that came with a later Coconut do not matter
+            now[2] = {i: v for i, v in now[2].items() if i in made[2]}
+        if made and made != now:
             return ("The IHU's setup has changed since this snapshot. "
                     "Restore the model, processor cores and helper setting "
                     "first.")

@@ -1,4 +1,5 @@
 """Tests that need neither dumps nor QEMU: python -m unittest discover frontend"""
+import copy
 import io
 import json
 import os
@@ -152,6 +153,18 @@ class MachineTests(Folder):
         # For files that the board looks for itself
         again.remove(again.machines[0])
         self.assertEqual(len(machines.Library().machines), 1)
+
+    def test_camera(self):
+        library = machines.Library()
+        flash = Path(self.folder, "flash.bin")
+        with open(flash, "wb") as file:
+            file.truncate(4 << 20)
+        machine = machines.Machine("a", "Car", "volvo-spa-ihu", {
+            "qspi": {"path": str(flash)}})
+        camera = "volvo-ihu-camera.kind=5"
+        self.assertIn(camera, machines.prepare(library, machine)["args"])
+        machine.options["camera"] = "off"
+        self.assertNotIn(camera, machines.prepare(library, machine)["args"])
 
     def test_names_and_debugger(self):
         library = machines.Library()
@@ -1114,6 +1127,9 @@ class SnapshotSessionTests(Folder):
         self.session.can_shut_down = False
         entry = {"name": "one", "details": self.kept}
         self.assertEqual(self.session.snapshot_mismatch(entry), "")
+        older = copy.deepcopy(entry)
+        older["details"]["setup"][2].pop("camera")
+        self.assertEqual(self.session.snapshot_mismatch(older), "")
         self.session.load_snapshot(entry)
         self.assertTrue(guest.ready and self.session.can_shut_down)
         self.assertEqual(guest.buffer, b"abc")
@@ -2176,6 +2192,9 @@ class SubCpuTests(Folder):
             self.assertIsNone(messages.parse_line(line))
         short = messages.parse_line("1 > 8585 01")
         self.assertEqual(messages.summary(short), "Car status  01")
+        view = messages.parse_line("1 < 5312 4402")
+        self.assertEqual(messages.describe(view),
+                         "Wants a camera view: rear, zoomed")
         call = messages.parse_line("1 < ff01 0901240000050001000100ff")
         self.assertEqual(messages.describe(call),
                          "Call 01000001, part 1")

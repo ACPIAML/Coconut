@@ -24,6 +24,8 @@ Drag the needle for the speed, or use the mouse wheel or the arrow keys. In \
 park, the car shifts to drive first. Click the headlights, the lock and the \
 fuel cap of the car.
 
+Shift to reverse for the parking camera. It shows a test pattern.
+
 Ignition: the climate controls only turn on with Driving. The names of its \
 steps are guesses.
 
